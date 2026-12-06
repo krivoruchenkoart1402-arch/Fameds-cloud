@@ -82,7 +82,7 @@ async def start(m: Message):
             "✨ Добро пожаловать в Gold Store!\n\n"
             "🛍 Здесь вы найдёте цифровые товары и подробные описания.\n\n"
             "Выберите действие ниже и ознакомьтесь с условиями перед оформлением заказа.")
-    banner = Path("banner.png")
+    banner = Path("banner(0).png")
     if banner.is_file():
         await m.answer_photo(banner.read_bytes(), caption=text, reply_markup=main_menu())
     else:
