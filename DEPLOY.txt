@@ -1,0 +1,1 @@
+Gold Store: inline buttons are attached directly under bot messages.\nRailway Variables: BOT_TOKEN and ADMIN_ID.\nStart command: python main.py\nKeep banner.jpg in the same folder as main.py.\nPayments are not connected; checkout only creates an order request.\n
