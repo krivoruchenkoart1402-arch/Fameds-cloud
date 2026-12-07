@@ -4,7 +4,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message,
@@ -21,9 +21,16 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 # =========================
 
 BASE_DIR = Path(__file__).resolve().parent
+
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "gold_store.db"))
 BANNER_PATH = BASE_DIR / "banner.jpg"
+
+CHANNEL_LINK = "https://t.me/goldesstore"
+CHAT_LINK = "https://t.me/goldstorchat"
+
+CHANNEL_ID = "@goldesstore"
+CHAT_ID = "@goldstorchat"
 
 try:
     ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -37,6 +44,7 @@ bot = Bot(TOKEN)
 dp = Dispatcher()
 
 admin_document_states = {}
+product_add_states = {}
 
 
 # =========================
@@ -142,6 +150,123 @@ def is_admin(user_id):
 
 
 # =========================
+# ОБЯЗАТЕЛЬНАЯ ПОДПИСКА
+# =========================
+
+def subscription_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="📢 Подписаться на канал",
+                url=CHANNEL_LINK,
+                style="success"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="💬 Вступить в чат",
+                url=CHAT_LINK,
+                style="success"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="✅ Проверить подписку",
+                callback_data="check_subscription",
+                style="success"
+            )
+        ]
+    ])
+
+
+async def check_user_subscription(user_id):
+    for chat_id in (CHANNEL_ID, CHAT_ID):
+        try:
+            member = await bot.get_chat_member(
+                chat_id=chat_id,
+                user_id=user_id
+            )
+
+            if member.status in (
+                "creator",
+                "administrator",
+                "member"
+            ):
+                continue
+
+            if (
+                member.status == "restricted"
+                and member.is_member
+            ):
+                continue
+
+            return False
+
+        except Exception as error:
+            print(
+                f"Ошибка проверки подписки {chat_id}: {error}"
+            )
+            return False
+
+    return True
+
+
+async def send_subscription(message):
+    await message.answer(
+        "🔒 Добро пожаловать в Gold Store!\n\n"
+        "Для доступа к магазину необходимо выполнить два условия:\n\n"
+        "1. Подписаться на наш Telegram-канал.\n"
+        "2. Вступить в наш Telegram-чат.\n\n"
+        "После этого нажми «Проверить подписку» 👇",
+        reply_markup=subscription_menu()
+    )
+
+
+class SubscriptionMiddleware(BaseMiddleware):
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+
+        if user is None:
+            return await handler(event, data)
+
+        # Администратор может пользоваться ботом без подписки.
+        if is_admin(user.id):
+            return await handler(event, data)
+
+        # Разрешаем запуск бота, чтобы показать экран подписки.
+        if isinstance(event, Message):
+            if event.text and event.text.startswith("/start"):
+                return await handler(event, data)
+
+            if not await check_user_subscription(user.id):
+                await send_subscription(event)
+                return
+
+        # Разрешаем кнопку проверки подписки.
+        elif isinstance(event, CallbackQuery):
+            if event.data == "check_subscription":
+                return await handler(event, data)
+
+            if not await check_user_subscription(user.id):
+                await event.answer(
+                    "⛔ Сначала подпишись на канал и вступи в чат!",
+                    show_alert=True
+                )
+
+                if event.message:
+                    await send_subscription(event.message)
+
+                return
+
+        return await handler(event, data)
+
+
+dp.message.middleware(SubscriptionMiddleware())
+dp.callback_query.middleware(SubscriptionMiddleware())
+
+
+# =========================
 # АДМИН-ПАНЕЛЬ
 # =========================
 
@@ -159,6 +284,13 @@ def admin_menu():
                 text="📚 Изменить соглашение",
                 callback_data="admin_edit:rules",
                 style="success"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="➕ Добавить товар",
+                callback_data="admin_add_product",
+                style="primary"
             )
         ],
         [
@@ -355,13 +487,37 @@ async def send_home(message: Message):
 
 
 # =========================
-# СТАРТ И АДМИН
+# СТАРТ И ПРОВЕРКА ПОДПИСКИ
 # =========================
 
 @dp.message(CommandStart())
 async def start(message: Message):
+    if not is_admin(message.from_user.id):
+        if not await check_user_subscription(message.from_user.id):
+            await send_subscription(message)
+            return
+
     await send_home(message)
 
+
+@dp.callback_query(F.data == "check_subscription")
+async def check_subscription_callback(callback: CallbackQuery):
+
+    if not is_admin(callback.from_user.id):
+        if not await check_user_subscription(callback.from_user.id):
+            await callback.answer(
+                "❌ Ты ещё не подписался на оба ресурса!",
+                show_alert=True
+            )
+            return
+
+    await callback.answer("✅ Подписка подтверждена!")
+    await send_home(callback.message)
+
+
+# =========================
+# МОЙ ID
+# =========================
 
 @dp.message(Command("myid"))
 async def myid(message: Message):
@@ -369,6 +525,10 @@ async def myid(message: Message):
         f"Твой Telegram ID: {message.from_user.id}"
     )
 
+
+# =========================
+# АДМИН-КОМАНДА
+# =========================
 
 @dp.message(Command("admin"))
 async def admin_command(message: Message):
@@ -386,7 +546,10 @@ async def admin_command(message: Message):
 @dp.callback_query(F.data == "admin_back")
 async def admin_back(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        await callback.answer(
+            "⛔ Доступ запрещён.",
+            show_alert=True
+        )
         return
 
     await callback.answer()
@@ -397,13 +560,156 @@ async def admin_back(callback: CallbackQuery):
 
 
 # =========================
+# ДОБАВЛЕНИЕ ТОВАРА
+# =========================
+
+@dp.callback_query(F.data == "admin_add_product")
+async def admin_add_product(callback: CallbackQuery):
+
+    if not is_admin(callback.from_user.id):
+        await callback.answer(
+            "⛔ Доступ запрещён.",
+            show_alert=True
+        )
+        return
+
+    await callback.answer()
+
+    product_add_states[callback.from_user.id] = {
+        "step": "category"
+    }
+
+    await callback.message.answer(
+        "➕ Добавление товара\n\n"
+        "Шаг 1/5. Отправь категорию товара.\n\n"
+        "Для отмены отправь /cancel"
+    )
+
+
+async def process_product_add(message: Message):
+    user_id = message.from_user.id
+    state = product_add_states.get(user_id)
+
+    if not state:
+        return False
+
+    value = (message.text or "").strip()
+
+    if value == "/cancel":
+        product_add_states.pop(user_id, None)
+        await message.answer("❌ Добавление товара отменено.")
+        return True
+
+    if not value:
+        await message.answer("⚠️ Отправь текст.")
+        return True
+
+    step = state["step"]
+
+    if step == "category":
+        state["category"] = value
+        state["step"] = "title"
+
+        await message.answer(
+            "Шаг 2/5.\n\n"
+            "Отправь название товара:"
+        )
+
+    elif step == "title":
+        state["title"] = value
+        state["step"] = "description"
+
+        await message.answer(
+            "Шаг 3/5.\n\n"
+            "Отправь описание товара:"
+        )
+
+    elif step == "description":
+        state["description"] = value
+        state["step"] = "price"
+
+        await message.answer(
+            "Шаг 4/5.\n\n"
+            "Отправь цену товара в рублях:"
+        )
+
+    elif step == "price":
+        try:
+            price = int(value)
+
+            if price < 0:
+                raise ValueError
+
+        except ValueError:
+            await message.answer(
+                "⚠️ Введи корректную цену целым неотрицательным числом."
+            )
+            return True
+
+        state["price"] = price
+        state["step"] = "stock"
+
+        await message.answer(
+            "Шаг 5/5.\n\n"
+            "Отправь количество товара:"
+        )
+
+    elif step == "stock":
+        try:
+            stock = int(value)
+
+            if stock < 0:
+                raise ValueError
+
+        except ValueError:
+            await message.answer(
+                "⚠️ Введи корректное количество целым неотрицательным числом."
+            )
+            return True
+
+        with db() as con:
+            con.execute("""
+                INSERT INTO products (
+                    category,
+                    title,
+                    description,
+                    price,
+                    stock
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                state["category"],
+                state["title"],
+                state["description"],
+                state["price"],
+                stock
+            ))
+
+        product_add_states.pop(user_id, None)
+
+        await message.answer(
+            "✅ Товар успешно добавлен!\n\n"
+            f"📦 Название: {state['title']}\n"
+            f"📂 Категория: {state['category']}\n"
+            f"💰 Цена: {state['price']} ₽\n"
+            f"📊 Количество: {stock}"
+        )
+
+    return True
+
+
+# =========================
 # РЕДАКТИРОВАНИЕ ДОКУМЕНТОВ
 # =========================
 
 @dp.callback_query(F.data.startswith("admin_edit:"))
 async def admin_edit_document(callback: CallbackQuery):
+
     if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        await callback.answer(
+            "⛔ Доступ запрещён.",
+            show_alert=True
+        )
         return
 
     await callback.answer()
@@ -429,24 +735,38 @@ async def admin_edit_document(callback: CallbackQuery):
 
 
 @dp.message(Command("cancel"))
-async def cancel_document_edit(message: Message):
+async def cancel_edit(message: Message):
     if not is_admin(message.from_user.id):
         return
 
+    cancelled = False
+
     if message.from_user.id in admin_document_states:
         admin_document_states.pop(message.from_user.id, None)
-        await message.answer("❌ Редактирование отменено.")
+        cancelled = True
+
+    if message.from_user.id in product_add_states:
+        product_add_states.pop(message.from_user.id, None)
+        cancelled = True
+
+    if cancelled:
+        await message.answer("❌ Действие отменено.")
     else:
         await message.answer("Сейчас ничего не редактируется.")
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
-async def receive_document_text(message: Message):
+async def receive_text(message: Message):
     user_id = message.from_user.id
 
     if not is_admin(user_id):
         return
 
+    # Сначала проверяем, идёт ли добавление товара.
+    if await process_product_add(message):
+        return
+
+    # Затем проверяем редактирование документов.
     document_name = admin_document_states.get(user_id)
 
     if not document_name:
@@ -478,11 +798,16 @@ async def receive_document_text(message: Message):
 
 @dp.callback_query(F.data == "admin_documents")
 async def admin_documents(callback: CallbackQuery):
+
     if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        await callback.answer(
+            "⛔ Доступ запрещён.",
+            show_alert=True
+        )
         return
 
     await callback.answer()
+
     await callback.message.answer(
         "👁 Выбери документ для просмотра:",
         reply_markup=document_admin_menu()
@@ -491,8 +816,12 @@ async def admin_documents(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("admin_view:"))
 async def admin_view_document(callback: CallbackQuery):
+
     if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        await callback.answer(
+            "⛔ Доступ запрещён.",
+            show_alert=True
+        )
         return
 
     await callback.answer()
@@ -603,7 +932,10 @@ async def category(callback: CallbackQuery):
 async def product_card(callback: CallbackQuery):
     await callback.answer()
 
-    product_id = int(callback.data.split(":")[1])
+    try:
+        product_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        return
 
     with db() as con:
         product = con.execute(
@@ -636,7 +968,11 @@ async def product_card(callback: CallbackQuery):
 async def buy_product(callback: CallbackQuery):
     await callback.answer()
 
-    product_id = int(callback.data.split(":")[1])
+    try:
+        product_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        return
+
     user = callback.from_user
 
     with db() as con:
@@ -657,8 +993,12 @@ async def buy_product(callback: CallbackQuery):
 
         con.execute("""
             INSERT INTO orders (
-                user_id, username, product_id,
-                total, status, created_at
+                user_id,
+                username,
+                product_id,
+                total,
+                status,
+                created_at
             )
             VALUES (?, ?, ?, ?, 'new', ?)
         """, (
@@ -691,8 +1031,8 @@ async def buy_product(callback: CallbackQuery):
                 f"ID: {user.id}\n"
                 f"Username: @{user.username or 'не указан'}"
             )
-        except Exception:
-            pass
+        except Exception as error:
+            print(f"Не удалось отправить уведомление админу: {error}")
 
 
 # =========================
@@ -719,7 +1059,10 @@ async def profile(callback: CallbackQuery):
         "💰 Баланс: не подключён"
     )
 
-    await callback.message.answer(text, reply_markup=back_menu())
+    await callback.message.answer(
+        text,
+        reply_markup=back_menu()
+    )
 
 
 # =========================
@@ -774,7 +1117,7 @@ async def rules(callback: CallbackQuery):
 
 
 # =========================
-# АДМИН: ДОБАВЛЕНИЕ ТОВАРА
+# ДОБАВЛЕНИЕ ТОВАРА ЧЕРЕЗ /add
 # =========================
 
 @dp.message(Command("add"))
@@ -799,7 +1142,13 @@ async def add_product(message: Message):
         price = int(parts[3].strip())
         stock = int(parts[4].strip())
 
-        if not category_name or not title or price < 0 or stock < 0:
+        if (
+            not category_name
+            or not title
+            or not description
+            or price < 0
+            or stock < 0
+        ):
             raise ValueError
 
     except ValueError:
@@ -809,10 +1158,20 @@ async def add_product(message: Message):
     with db() as con:
         con.execute("""
             INSERT INTO products (
-                category, title, description, price, stock
+                category,
+                title,
+                description,
+                price,
+                stock
             )
             VALUES (?, ?, ?, ?, ?)
-        """, (category_name, title, description, price, stock))
+        """, (
+            category_name,
+            title,
+            description,
+            price,
+            stock
+        ))
 
     await message.answer("✅ Товар добавлен в каталог!")
 
@@ -821,12 +1180,7 @@ async def add_product(message: Message):
 # АДМИН: ЗАЯВКИ
 # =========================
 
-@dp.message(Command("orders"))
-async def orders_command(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ Доступ запрещён.")
-        return
-
+async def send_orders(message: Message):
     with db() as con:
         orders = con.execute("""
             SELECT orders.*, products.title
@@ -853,42 +1207,26 @@ async def orders_command(message: Message):
     await message.answer(text)
 
 
-# =========================
-# АДМИН: ЗАЯВКИ ИЗ ПАНЕЛИ
-# =========================
+@dp.message(Command("orders"))
+async def orders_command(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Доступ запрещён.")
+        return
+
+    await send_orders(message)
+
 
 @dp.callback_query(F.data == "admin_orders")
 async def admin_orders_callback(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
-        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        await callback.answer(
+            "⛔ Доступ запрещён.",
+            show_alert=True
+        )
         return
 
     await callback.answer()
-
-    with db() as con:
-        orders = con.execute("""
-            SELECT orders.*, products.title
-            FROM orders
-            LEFT JOIN products ON products.id = orders.product_id
-            ORDER BY orders.id DESC
-            LIMIT 20
-        """).fetchall()
-
-    if not orders:
-        await callback.message.answer("Заявок пока нет.")
-        return
-
-    text = "📋 Последние заявки:\n\n"
-
-    for order in orders:
-        text += (
-            f"№{order['id']} — {order['title'] or 'Товар удалён'}\n"
-            f"Покупатель: {order['user_id']}\n"
-            f"Сумма: {order['total']} ₽\n"
-            f"Статус: {order['status']}\n\n"
-        )
-
-    await callback.message.answer(text)
+    await send_orders(callback.message)
 
 
 # =========================
@@ -901,6 +1239,8 @@ async def main():
     print("Gold Store запущен!")
     print(f"Баннер найден: {BANNER_PATH.is_file()}")
     print(f"ADMIN_ID задан: {ADMIN_ID != 0}")
+    print(f"Канал для проверки: {CHANNEL_ID}")
+    print(f"Чат для проверки: {CHAT_ID}")
 
     await dp.start_polling(bot)
 
