@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import sqlite3
 from datetime import datetime
@@ -39,6 +40,12 @@ except ValueError:
 
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в переменных Railway")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+log = logging.getLogger("goldstore")
 
 bot = Bot(TOKEN)
 dp = Dispatcher()
@@ -273,6 +280,49 @@ class SubscriptionMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+class LoggingMiddleware(BaseMiddleware):
+    """Логирует входящие сообщения и текущее состояние администратора."""
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+
+        if user is not None and isinstance(event, Message):
+            text = event.text or event.caption or ""
+            state = product_add_states.get(user.id)
+            log.info(
+                "MSG user=%s admin=%s type=%s text=%r add_state=%s doc_state=%s",
+                user.id,
+                is_admin(user.id),
+                event.content_type,
+                text[:200],
+                state,
+                admin_document_states.get(user.id),
+            )
+        elif user is not None and isinstance(event, CallbackQuery):
+            log.info("CALLBACK user=%s data=%r", user.id, event.data)
+
+        try:
+            return await handler(event, data)
+        except Exception:
+            log.exception("Ошибка в обработчике")
+            target = event if isinstance(event, Message) else getattr(event, "message", None)
+            if target is not None:
+                try:
+                    await target.answer(
+                        "⚠️ Произошла ошибка при обработке. "
+                        "Попробуй ещё раз или отправь /cancel."
+                    )
+                except Exception:
+                    log.exception("Не удалось отправить сообщение об ошибке")
+            if isinstance(event, CallbackQuery):
+                try:
+                    await event.answer("⚠️ Ошибка, попробуй ещё раз.", show_alert=True)
+                except Exception:
+                    pass
+
+
+dp.message.outer_middleware(LoggingMiddleware())
+dp.callback_query.outer_middleware(LoggingMiddleware())
 dp.message.middleware(SubscriptionMiddleware())
 dp.callback_query.middleware(SubscriptionMiddleware())
 
@@ -597,6 +647,40 @@ async def admin_add_product(callback: CallbackQuery):
     )
 
 
+PASS_THROUGH_COMMANDS = ("/start", "/admin", "/myid", "/add", "/orders")
+
+
+def in_product_add(message: Message) -> bool:
+    """Админ сейчас добавляет товар, и сообщение не служебная команда."""
+    if message.from_user is None:
+        return False
+    if message.from_user.id not in product_add_states:
+        return False
+    if not is_admin(message.from_user.id):
+        return False
+    text = (message.text or "").strip()
+    command = text.split()[0].split("@")[0].lower() if text else ""
+    return command not in PASS_THROUGH_COMMANDS
+
+
+@dp.message(in_product_add)
+async def product_add_flow(message: Message):
+    # Зарегистрирован раньше остальных текстовых обработчиков и принимает
+    # любое сообщение админа во время добавления товара (в т.ч. не текст).
+    try:
+        handled = await process_product_add(message)
+    except Exception:
+        log.exception("Ошибка на шаге добавления товара")
+        await message.answer(
+            "⚠️ Не удалось обработать этот шаг. Попробуй ещё раз "
+            "или отправь /cancel, чтобы начать заново."
+        )
+        return
+
+    if not handled:
+        await message.answer("⚠️ Не удалось обработать сообщение.")
+
+
 async def process_product_add(message: Message):
     user_id = message.from_user.id
     state = product_add_states.get(user_id)
@@ -605,14 +689,19 @@ async def process_product_add(message: Message):
         return False
 
     value = (message.text or "").strip()
+    log.info("Шаг добавления товара: user=%s step=%s", user_id, state.get("step"))
 
     if value == "/cancel":
         product_add_states.pop(user_id, None)
+        admin_document_states.pop(user_id, None)
         await message.answer("❌ Добавление товара отменено.")
         return True
 
     if not value:
-        await message.answer("⚠️ Отправь текст.")
+        await message.answer(
+            "⚠️ Отправь ответ обычным текстовым сообщением "
+            "(не фото, не файл и не стикер)."
+        )
         return True
 
     step = state["step"]
@@ -638,6 +727,7 @@ async def process_product_add(message: Message):
     elif step == "description":
         state["description"] = value
         state["step"] = "price"
+        log.info("Описание получено, жду цену: user=%s", user_id)
 
         await message.answer(
             "Шаг 4/5.\n\n"
@@ -1300,6 +1390,9 @@ async def main():
     print(f"ADMIN_ID задан: {ADMIN_ID != 0}")
     print(f"Канал для проверки: {CHANNEL_ID}")
     print(f"Чат для проверки: {CHAT_ID}")
+
+    me = await bot.get_me()
+    log.info("Бот @%s запущен, ADMIN_ID задан: %s", me.username, ADMIN_ID != 0)
 
     await dp.start_polling(bot)
 
