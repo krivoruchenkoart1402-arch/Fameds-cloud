@@ -1148,11 +1148,73 @@ async def admin_add_product(callback: CallbackQuery):
     clear_state(callback.from_user.id, PRODUCT_EDIT)
     set_state(callback.from_user.id, PRODUCT, "category", {})
 
+    cats = _product_categories()
+    if not cats:
+        await callback.message.answer(
+            "➕ Добавление товара\n\n"
+            "Шаг 1/5. Отправь категорию товара.\n\n"
+            "Для отмены отправь /cancel"
+        )
+        return
+
+    builder = InlineKeyboardBuilder()
+    for i, c in enumerate(cats):
+        builder.button(text=f"📦 {c}", callback_data=f"padd_cat:{i}")
+    builder.button(text="➕ Создать новое", callback_data="padd_new")
+    builder.adjust(1)
     await callback.message.answer(
         "➕ Добавление товара\n\n"
-        "Шаг 1/5. Отправь категорию товара.\n\n"
-        "Для отмены отправь /cancel"
+        "Шаг 1/5. Выбери категорию или создай новую.\n\n"
+        "Для отмены отправь /cancel",
+        reply_markup=builder.as_markup()
     )
+
+
+def _product_categories():
+    with db() as con:
+        return [
+            r["category"] for r in con.execute(
+                "SELECT DISTINCT category FROM products ORDER BY category"
+            )
+        ]
+
+
+@dp.callback_query(F.data.startswith("padd_cat:"))
+async def admin_add_pick_category(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    state = get_state(callback.from_user.id, PRODUCT)
+    if not state or state.get("step") != "category":
+        await callback.answer("Добавление уже не активно.", show_alert=True)
+        return
+    cats = _product_categories()
+    try:
+        category = cats[int(callback.data.split(":", 1)[1])]
+    except (ValueError, IndexError):
+        await callback.answer("Список изменился, начни заново.",
+                              show_alert=True)
+        return
+    await callback.answer()
+    data = state["data"]
+    data["category"] = category
+    set_state(callback.from_user.id, PRODUCT, "title", data)
+    await callback.message.answer(
+        f"📂 Категория: {category}\n\n" + STEP_PROMPTS["title"]
+    )
+
+
+@dp.callback_query(F.data == "padd_new")
+async def admin_add_new_category(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    state = get_state(callback.from_user.id, PRODUCT)
+    if not state or state.get("step") != "category":
+        await callback.answer("Добавление уже не активно.", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.answer("Отправь название новой категории.")
 
 
 _state_locks = {}
