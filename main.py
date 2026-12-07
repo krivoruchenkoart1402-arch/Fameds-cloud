@@ -10,6 +10,7 @@ from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.exceptions import (
     TelegramAPIError,
+    TelegramBadRequest,
     TelegramConflictError,
 )
 from aiogram.types import (
@@ -413,6 +414,17 @@ def migrate_db(con):
         con.execute(
             "ALTER TABLE products ADD COLUMN description_entities TEXT"
         )
+    if "icon_custom_emoji_id" not in columns:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN icon_custom_emoji_id TEXT"
+        )
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS category_icons (
+            category TEXT PRIMARY KEY,
+            icon_custom_emoji_id TEXT NOT NULL
+        )
+    """)
 
     con.execute("""
         CREATE TABLE IF NOT EXISTS admin_states (
@@ -571,22 +583,60 @@ def clear_state(user_id, kind=None):
     return cur.rowcount > 0
 
 
+def leading_custom_emoji(title, entities):
+    """Premium Emoji в самом начале названия -> (custom_emoji_id, название
+    без него). Это значение для поля кнопки icon_custom_emoji_id, а не
+    entities текста: в тексте кнопок entities не работают."""
+    for e in entities or []:
+        if (e.get("type") == "custom_emoji" and e.get("offset") == 0
+                and e.get("custom_emoji_id")):
+            raw = title.encode("utf-16-le")[e["length"] * 2:]
+            rest = raw.decode("utf-16-le", errors="ignore").lstrip()
+            return e["custom_emoji_id"], rest or title
+    return None, title
+
+
 def insert_product(category, title, description, price, stock,
                    title_entities=None, description_entities=None):
+    icon_id, _ = leading_custom_emoji(title, title_entities)
+
     with db() as con:
         con.execute("""
             INSERT INTO products (
                 category, title, description, price, stock,
-                title_entities, description_entities
+                title_entities, description_entities, icon_custom_emoji_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             category, title, description, price, stock,
             json.dumps(title_entities, ensure_ascii=False)
             if title_entities else None,
             json.dumps(description_entities, ensure_ascii=False)
             if description_entities else None,
+            icon_id,
         ))
+
+
+def product_icon(product):
+    """(icon_id, текст названия для кнопки). Для старых товаров иконка
+    берётся из сохранённых entities названия."""
+    title = product["title"]
+    derived, clean = leading_custom_emoji(
+        title, parse_entities(product["title_entities"])
+    )
+
+    if derived:
+        return derived, clean
+
+    return None, title
+
+
+def get_category_icons():
+    with db() as con:
+        return {
+            r["category"]: r["icon_custom_emoji_id"]
+            for r in con.execute("SELECT * FROM category_icons")
+        }
 
 
 # =========================
@@ -848,14 +898,21 @@ def back_menu():
     ])
 
 
-def categories_menu(categories):
+def _icon_kwargs(icon_id, use_icons):
+    return {"icon_custom_emoji_id": icon_id} if icon_id and use_icons else {}
+
+
+def categories_menu(categories, use_icons=True):
     builder = InlineKeyboardBuilder()
+    icons = get_category_icons() if use_icons else {}
 
     for category in categories:
+        icon_id = icons.get(category)
         builder.button(
-            text=f"📦 {category}",
+            text=category if icon_id else f"📦 {category}",
             callback_data=f"cat:{category}",
-            style="primary"
+            style="primary",
+            **_icon_kwargs(icon_id, use_icons)
         )
 
     builder.button(
@@ -868,14 +925,18 @@ def categories_menu(categories):
     return builder.as_markup()
 
 
-def products_menu(products, category):
+def products_menu(products, category, use_icons=True):
     builder = InlineKeyboardBuilder()
 
     for product in products:
+        icon_id, title = (
+            product_icon(product) if use_icons else (None, product["title"])
+        )
         builder.button(
-            text=f"{product['title']} — {product['price']} ₽",
+            text=f"{title} — {product['price']} ₽",
             callback_data=f"product:{product['id']}",
-            style="primary"
+            style="primary",
+            **_icon_kwargs(icon_id, use_icons)
         )
 
     builder.button(
@@ -1317,6 +1378,59 @@ async def home_callback(callback: CallbackQuery):
         )
 
 
+async def answer_with_icon_fallback(message, text, build_markup):
+    """Если Telegram отклонил icon_custom_emoji_id (например, у владельца
+    бота нет Premium), показываем те же кнопки без иконок."""
+    try:
+        await message.answer(text, reply_markup=build_markup(True))
+    except TelegramBadRequest as e:
+        log.warning("кнопки с icon_custom_emoji_id отклонены: %s", e)
+        await message.answer(text, reply_markup=build_markup(False))
+
+
+@dp.message(Command("category_icon"))
+async def category_icon_cmd(message: Message):
+    """/category_icon Категория | <Premium Emoji>  (или | - чтобы убрать)"""
+    if not is_admin(message.from_user.id):
+        return
+
+    full = message.text or ""
+    body = full.split(None, 1)[1] if len(full.split(None, 1)) > 1 else ""
+    name, _, tail = body.partition("|")
+    name = name.strip()
+
+    if not name or not tail.strip():
+        await message.answer(
+            "Формат:\n/category_icon категория | Premium Emoji\n"
+            "Чтобы убрать иконку: /category_icon категория | -"
+        )
+        return
+
+    if tail.strip() == "-":
+        with db() as con:
+            con.execute("DELETE FROM category_icons WHERE category = ?",
+                        (name,))
+        await message.answer("✅ Иконка категории убрана.")
+        return
+
+    icon_id = next(
+        (e.custom_emoji_id for e in (message.entities or [])
+         if e.type == "custom_emoji"), None
+    )
+
+    if not icon_id:
+        await message.answer("⚠️ Вставь Premium Emoji после «|».")
+        return
+
+    with db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO category_icons VALUES (?, ?)",
+            (name, icon_id)
+        )
+
+    await message.answer("✅ Иконка категории сохранена.")
+
+
 # =========================
 # МАГАЗИН
 # =========================
@@ -1343,9 +1457,10 @@ async def shop(callback: CallbackQuery):
         )
         return
 
-    await callback.message.answer(
+    await answer_with_icon_fallback(
+        callback.message,
         "🛒 Магазин\n\nВыбери категорию:",
-        reply_markup=categories_menu(categories)
+        lambda use_icons: categories_menu(categories, use_icons)
     )
 
 
@@ -1371,9 +1486,10 @@ async def category(callback: CallbackQuery):
         )
         return
 
-    await callback.message.answer(
+    await answer_with_icon_fallback(
+        callback.message,
         f"📦 Категория: {category_name}\n\nВыбери товар:",
-        reply_markup=products_menu(products, category_name)
+        lambda use_icons: products_menu(products, category_name, use_icons)
     )
 
 
