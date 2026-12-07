@@ -1674,14 +1674,46 @@ async def home_callback(callback: CallbackQuery):
         )
 
 
-async def answer_with_icon_fallback(message, text, build_markup):
+async def answer_with_icon_fallback(message, text, build_markup,
+                                    entities=None):
     """Если Telegram отклонил icon_custom_emoji_id (например, у владельца
     бота нет Premium), показываем те же кнопки без иконок."""
     try:
-        await message.answer(text, reply_markup=build_markup(True))
+        await message.answer(text, reply_markup=build_markup(True),
+                             entities=entities)
     except TelegramBadRequest as e:
         log.warning("кнопки с icon_custom_emoji_id отклонены: %s", e)
         await message.answer(text, reply_markup=build_markup(False))
+
+
+def category_title_with_icon(category):
+    """Текст «📦 Категория: <название>», где обычный эмодзи в начале названия
+    (или заглушка) заменён Premium Emoji категории. -> (text, entities)."""
+    prefix = "📦 Категория: "
+    text = f"{prefix}{category}"
+    icon_id = get_category_icons().get(category)
+
+    if not icon_id:
+        return text, None
+
+    rest = strip_leading_symbols(category)
+    lead = category[:len(category) - len(rest)].strip() if rest != category \
+        else ""
+
+    if lead:
+        name_part = category
+        emoji = lead
+        offset = u16(prefix) + u16(category[:category.index(lead)])
+    else:
+        emoji = "⭐"
+        name_part = f"{emoji} {category}"
+        offset = u16(prefix)
+
+    text = prefix + name_part
+    return text, to_message_entities([{
+        "type": "custom_emoji", "offset": offset, "length": u16(emoji),
+        "custom_emoji_id": icon_id,
+    }], text)
 
 
 @dp.message(Command("category_icon"))
@@ -1808,10 +1840,14 @@ async def category(callback: CallbackQuery):
         )
         return
 
+    title, title_ents = category_title_with_icon(category_name)
+    text = f"{title}\n\nВыбери товар:"
+
     await answer_with_icon_fallback(
         callback.message,
-        f"📦 Категория: {category_name}\n\nВыбери товар:",
-        lambda use_icons: products_menu(products, category_name, use_icons)
+        text,
+        lambda use_icons: products_menu(products, category_name, use_icons),
+        entities=title_ents
     )
 
 
