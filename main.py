@@ -122,6 +122,127 @@ def entity_types(entities):
     return [e.type for e in (entities or [])]
 
 
+# Типы RichText (Bot API 9.x+), которые переносим в обычные entities.
+_RICH_SIMPLE = {
+    "bold": "bold", "italic": "italic", "underline": "underline",
+    "strikethrough": "strikethrough", "spoiler": "spoiler", "code": "code",
+}
+
+
+def _rich_text_to_plain(node, out, ents, pos):
+    """Разворачивает RichText (str | list | dict) в текст и entities.
+
+    out — список строк, pos — [текущий offset в UTF-16]."""
+    if node is None:
+        return
+
+    if isinstance(node, str):
+        out.append(node)
+        pos[0] += u16(node)
+        return
+
+    if isinstance(node, list):
+        for item in node:
+            _rich_text_to_plain(item, out, ents, pos)
+        return
+
+    if not isinstance(node, dict):
+        return
+
+    kind = node.get("type")
+
+    if kind == "custom_emoji":
+        alt = node.get("alternative_text") or "\u2b50"
+        ents.append({
+            "type": "custom_emoji", "offset": pos[0], "length": u16(alt),
+            "custom_emoji_id": node.get("custom_emoji_id"),
+        })
+        out.append(alt)
+        pos[0] += u16(alt)
+        return
+
+    start = pos[0]
+    _rich_text_to_plain(node.get("text"), out, ents, pos)
+
+    if pos[0] > start:
+        if kind in _RICH_SIMPLE:
+            ents.append({"type": _RICH_SIMPLE[kind], "offset": start,
+                         "length": pos[0] - start})
+        elif kind == "url" and node.get("url"):
+            ents.append({"type": "text_link", "offset": start,
+                         "length": pos[0] - start, "url": node["url"]})
+
+
+def _rich_blocks_to_plain(blocks, out, ents, pos):
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+
+        if out:
+            out.append("\n\n")
+            pos[0] += 2
+
+        if block.get("type") == "list":
+            for n, item in enumerate(block.get("items") or []):
+                if n:
+                    out.append("\n")
+                    pos[0] += 1
+                label = (item.get("label") or "\u2022") + " "
+                out.append(label)
+                pos[0] += u16(label)
+                _rich_blocks_to_plain(item.get("blocks"), out, ents, pos)
+        elif "text" in block:
+            _rich_text_to_plain(block.get("text"), out, ents, pos)
+        elif block.get("blocks"):
+            _rich_blocks_to_plain(block["blocks"], out, ents, pos)
+
+
+def extract_message_text(message):
+    """Возвращает (text, entities, source).
+
+    Текст может прийти не только в message.text: подпись (caption) или
+    «rich message» — длинное форматированное сообщение, которое старые
+    версии aiogram не разбирают (content_type=UNKNOWN, text=None)."""
+    if message.text:
+        return message.text, entities_to_list(message.entities), "text"
+
+    if message.caption:
+        return (message.caption,
+                entities_to_list(message.caption_entities), "caption")
+
+    rich = getattr(message, "rich_message", None)
+
+    if rich is None:
+        rich = (message.model_extra or {}).get("rich_message")
+
+    if rich is not None:
+        if not isinstance(rich, dict):
+            rich = rich.model_dump(mode="json", exclude_none=True)
+
+        out, ents, pos = [], [], [0]
+        _rich_blocks_to_plain(rich.get("blocks"), out, ents, pos)
+        return "".join(out), ents, "rich_message"
+
+    return "", [], "none"
+
+
+def log_rejected_message(message, reason):
+    """Пишет причину отказа. Текст сообщения не логируется."""
+    log.warning(
+        "message rejected: reason=%s user=%s content_type=%s "
+        "text_is_none=%s caption_is_none=%s entities=%s "
+        "caption_entities=%s extra_fields=%s",
+        reason,
+        message.from_user.id if message.from_user else None,
+        message.content_type,
+        message.text is None,
+        message.caption is None,
+        entity_types(message.entities),
+        entity_types(message.caption_entities),
+        sorted((message.model_extra or {}).keys()),
+    )
+
+
 def slice_with_entities(text, entities, start, end):
     """Срез текста по UTF-16 индексам вместе с entities (list of dict)."""
     raw = text.encode("utf-16-le")
@@ -936,9 +1057,8 @@ async def _process_product_add(message: Message):
 
     step = state["step"]
     data = state["data"]
-    value, ents = strip_with_entities(
-        message.text or "", entities_to_list(message.entities)
-    )
+    raw_text, raw_ents, source = extract_message_text(message)
+    value, ents = strip_with_entities(raw_text, raw_ents)
 
     if value == "/cancel":
         clear_state(user_id, PRODUCT)
@@ -946,8 +1066,13 @@ async def _process_product_add(message: Message):
         return True
 
     if not value:
+        log_rejected_message(message, "empty_text_after_strip")
         await message.answer("⚠️ Отправь текст.")
         return True
+
+    if source != "text":
+        log.info("product step=%s text taken from %s (len=%s)",
+                 step, source, len(value))
 
     if step == "category":
         data["category"] = value
@@ -1633,13 +1758,14 @@ class LogIncomingMiddleware(BaseMiddleware):
             custom = sum(1 for e in ents if e.type == "custom_emoji")
             log.info(
                 "incoming message user=%s chat=%s text_len=%s "
-                "entities=%s custom_emoji=%s content_type=%s",
+                "entities=%s custom_emoji=%s content_type=%s extra_fields=%s",
                 event.from_user.id if event.from_user else None,
                 event.chat.id,
                 len(event.text or event.caption or ""),
                 entity_types(ents),
                 custom,
                 event.content_type,
+                sorted((event.model_extra or {}).keys()),
             )
         elif isinstance(event, CallbackQuery):
             log.info(
@@ -1678,6 +1804,15 @@ async def on_error(event: ErrorEvent):
 @dp.message(F.from_user.id == ADMIN_ID, ~F.text)
 async def admin_non_text_during_state(message: Message):
     if ADMIN_ID and get_state(message.from_user.id, PRODUCT):
+        # Текст мог прийти не в message.text (rich message, caption).
+        text, _, source = extract_message_text(message)
+
+        if text.strip() and not text.strip().startswith("/"):
+            log.info("text recovered from %s, len=%s", source, len(text))
+            await process_product_add(message)
+            return
+
+        log_rejected_message(message, "no_text_in_message")
         await message.answer(
             "⚠️ Сейчас нужен текст. Для отмены отправь /cancel"
         )
