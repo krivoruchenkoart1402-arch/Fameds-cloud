@@ -8,7 +8,10 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
-from aiogram.exceptions import TelegramConflictError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramConflictError,
+)
 from aiogram.types import (
     ErrorEvent,
     MessageEntity,
@@ -171,6 +174,65 @@ def compose(*pieces):
 
 
 MAX_ENTITIES = 100
+MAX_MESSAGE_UNITS = 4096
+
+
+def split_with_entities(text, entities, limit=MAX_MESSAGE_UNITS,
+                       max_entities=MAX_ENTITIES):
+    """Делит длинный текст на части, которые принимает Telegram:
+    не больше limit (UTF-16) и max_entities entities в части.
+    Режет по переносам строк, не разрывая суррогатные пары;
+    entities переносятся в каждую часть."""
+    total = u16(text)
+    entities = entities or []
+
+    if total <= limit and len(entities) <= max_entities:
+        return [(text, entities)]
+
+    raw = text.encode("utf-16-le")
+    chunks = []
+    start = 0
+
+    while start < total:
+        end = min(start + limit, total)
+
+        inside = sorted(
+            (e for e in entities
+             if e["offset"] < end and e["offset"] + e["length"] > start),
+            key=lambda e: e["offset"]
+        )
+
+        if len(inside) > max_entities:
+            boundary = inside[max_entities]["offset"]
+
+            if boundary > start:
+                end = min(end, boundary)
+
+        if end < total:
+            window = raw[start * 2:end * 2].decode(
+                "utf-16-le", errors="ignore"
+            )
+            cut = window.rfind("\n")
+
+            if cut > 0:
+                end = start + u16(window[:cut + 1])
+            else:
+                unit = int.from_bytes(raw[(end - 1) * 2:end * 2], "little")
+
+                if 0xD800 <= unit <= 0xDBFF and end - 1 > start:
+                    end -= 1
+
+        chunks.append(slice_with_entities(text, entities, start, end))
+        start = end
+
+    return chunks
+
+
+def describe_telegram_error(error):
+    if isinstance(error, TelegramAPIError):
+        return f"Telegram отклонил сообщение: {error.message}"
+
+    return f"Внутренняя ошибка ({type(error).__name__}), подробности в логах."
 
 
 def to_message_entities(entities, text=None):
@@ -1224,11 +1286,21 @@ async def product_card(callback: CallbackQuery):
         f"🔥 Продано: {product['sold']}"
     )
 
-    await callback.message.answer(
-        text,
-        entities=to_message_entities(ents, text),
-        reply_markup=product_menu(product_id)
-    )
+    chunks = split_with_entities(text, ents)
+
+    try:
+        for index, (chunk, chunk_ents) in enumerate(chunks):
+            last = index == len(chunks) - 1
+            await callback.message.answer(
+                chunk,
+                entities=to_message_entities(chunk_ents, chunk),
+                reply_markup=product_menu(product_id) if last else None
+            )
+    except TelegramAPIError as error:
+        log.exception("Не удалось отправить карточку товара %s", product_id)
+        await callback.message.answer(
+            "⚠️ Не удалось показать товар. " + describe_telegram_error(error)
+        )
 
 
 # =========================
@@ -1595,7 +1667,10 @@ async def on_error(event: ErrorEvent):
 
     if message:
         try:
-            await message.answer("⚠️ Произошла ошибка. Попробуй ещё раз.")
+            await message.answer(
+                "⚠️ Произошла ошибка. "
+                + describe_telegram_error(event.exception)
+            )
         except Exception:
             log.exception("Не удалось отправить сообщение об ошибке")
 
