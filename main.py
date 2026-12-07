@@ -92,6 +92,14 @@ dp = Dispatcher()
 
 PRODUCT = "product"
 DOCUMENT = "document"
+PRODUCT_EDIT = "product_edit"
+EDIT_FIELDS = {
+    "title": "название",
+    "description": "описание",
+    "price": "цену (целое число)",
+    "stock": "количество (целое число)",
+    "category": "категорию",
+}
 PRODUCT_STEPS = ("category", "title", "description", "price", "stock")
 STEP_PROMPTS = {
     "category": "Шаг 1/5. Отправь категорию товара.",
@@ -807,6 +815,13 @@ def admin_menu():
         ],
         [
             InlineKeyboardButton(
+                text="✏️ Изменить / удалить товар",
+                callback_data="admin_products",
+                style="primary"
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 text="👁 Просмотреть документы",
                 callback_data="admin_documents",
                 style="primary"
@@ -1099,6 +1114,7 @@ async def admin_add_product(callback: CallbackQuery):
 
     await callback.answer()
 
+    clear_state(callback.from_user.id, PRODUCT_EDIT)
     set_state(callback.from_user.id, PRODUCT, "category", {})
 
     await callback.message.answer(
@@ -1228,6 +1244,266 @@ async def _process_product_add(message: Message):
 
 
 # =========================
+# ИЗМЕНЕНИЕ И УДАЛЕНИЕ ТОВАРА
+# =========================
+
+def _admin_only(callback):
+    return is_admin(callback.from_user.id)
+
+
+def _short(text, n=40):
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+@dp.callback_query(F.data == "admin_products")
+async def admin_products(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    with db() as con:
+        products = con.execute(
+            "SELECT id, title, category FROM products "
+            "WHERE active = 1 ORDER BY id DESC LIMIT 60"
+        ).fetchall()
+
+    if not products:
+        await callback.message.answer("Товаров пока нет.")
+        return
+
+    builder = InlineKeyboardBuilder()
+
+    for pr in products:
+        builder.button(
+            text=_short(f"{pr['id']} · {pr['title']}"),
+            callback_data=f"admin_prod:{pr['id']}",
+            style="primary"
+        )
+
+    builder.button(
+        text="⬅️ Админ-панель", callback_data="admin_back", style="primary"
+    )
+    builder.adjust(1)
+
+    await callback.message.answer(
+        "✏️ Выбери товар:", reply_markup=builder.as_markup()
+    )
+
+
+def _product_admin_card(product):
+    text = (
+        f"📦 #{product['id']} · {product['title']}\n"
+        f"📂 Категория: {product['category']}\n"
+        f"💰 Цена: {product['price']} ₽\n"
+        f"📊 Количество: {product['stock']}\n\n"
+        "Что изменить?"
+    )
+    builder = InlineKeyboardBuilder()
+    pid = product["id"]
+
+    for field, label in (
+        ("title", "✏️ Название"), ("description", "📝 Описание"),
+        ("price", "💰 Цена"), ("stock", "📊 Количество"),
+        ("category", "📂 Категория"),
+    ):
+        builder.button(
+            text=label, callback_data=f"admin_pedit:{pid}:{field}",
+            style="primary"
+        )
+
+    builder.button(
+        text="🗑 Удалить", callback_data=f"admin_pdel:{pid}", style="danger"
+    )
+    builder.button(
+        text="⬅️ К списку", callback_data="admin_products", style="primary"
+    )
+    builder.adjust(2, 2, 1, 1, 1)
+    return text, builder.as_markup()
+
+
+def _get_active_product(product_id):
+    with db() as con:
+        return con.execute(
+            "SELECT * FROM products WHERE id = ? AND active = 1",
+            (product_id,)
+        ).fetchone()
+
+
+@dp.callback_query(F.data.startswith("admin_prod:"))
+async def admin_product_card(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    try:
+        product = _get_active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+
+    if not product:
+        await callback.message.answer("Товар не найден.")
+        return
+
+    text, markup = _product_admin_card(product)
+    await callback.message.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("admin_pedit:"))
+async def admin_product_edit_start(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    try:
+        _, pid, field = callback.data.split(":")
+        pid = int(pid)
+    except ValueError:
+        return
+
+    if field not in EDIT_FIELDS or not _get_active_product(pid):
+        await callback.message.answer("Товар не найден.")
+        return
+
+    clear_state(callback.from_user.id, PRODUCT)
+    set_state(callback.from_user.id, PRODUCT_EDIT, field, {"id": pid})
+    await callback.message.answer(
+        f"Отправь новое значение: {EDIT_FIELDS[field]}.\n\n"
+        "Для отмены отправь /cancel"
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_pdel:"))
+async def admin_product_delete_ask(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    try:
+        product = _get_active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+
+    if not product:
+        await callback.message.answer("Товар не найден.")
+        return
+
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="🗑 Да, удалить",
+        callback_data=f"admin_pdelok:{product['id']}", style="danger"
+    )
+    builder.button(
+        text="⬅️ Отмена",
+        callback_data=f"admin_prod:{product['id']}", style="primary"
+    )
+    builder.adjust(1)
+    await callback.message.answer(
+        f"Удалить товар «{product['title']}»? "
+        "Из каталога он пропадёт, старые заявки сохранятся.",
+        reply_markup=builder.as_markup()
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_pdelok:"))
+async def admin_product_delete(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    try:
+        pid = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        return
+
+    with db() as con:
+        cur = con.execute(
+            "UPDATE products SET active = 0 WHERE id = ? AND active = 1",
+            (pid,)
+        )
+
+    log.info("product %s deleted (active=0) rows=%s", pid, cur.rowcount)
+    await callback.message.answer(
+        "🗑 Товар удалён." if cur.rowcount else "Товар уже удалён."
+    )
+
+
+async def process_product_edit(message: Message):
+    """Принимает новое значение поля товара. True, если сообщение занято."""
+    user_id = message.from_user.id
+    state = get_state(user_id, PRODUCT_EDIT)
+
+    if not state:
+        return False
+
+    field = state.get("step")
+    pid = (state.get("data") or {}).get("id")
+
+    if state.get("broken") or field not in EDIT_FIELDS or not pid:
+        clear_state(user_id, PRODUCT_EDIT)
+        await message.answer("⚠️ Не удалось продолжить. Начни из /admin.")
+        return True
+
+    raw_text, raw_ents, source = extract_message_text(message)
+    value, ents = strip_with_entities(raw_text, raw_ents)
+
+    if not value:
+        log_rejected_message(message, "edit_empty_text")
+        await message.answer("⚠️ Отправь текст.")
+        return True
+
+    if not _get_active_product(pid):
+        clear_state(user_id, PRODUCT_EDIT)
+        await message.answer("Товар не найден.")
+        return True
+
+    sets, args = [], []
+
+    if field in ("price", "stock"):
+        try:
+            number = int(value)
+            if number < 0:
+                raise ValueError
+        except ValueError:
+            await message.answer("⚠️ Введи целое неотрицательное число.")
+            return True
+        sets, args = [f"{field} = ?"], [number]
+    elif field == "category":
+        sets, args = ["category = ?"], [value]
+    else:
+        sets = [f"{field} = ?", f"{field}_entities = ?"]
+        args = [value, json.dumps(ents, ensure_ascii=False) if ents else None]
+
+        if field == "title":
+            icon_id, _ = leading_custom_emoji(value, ents)
+            sets.append("icon_custom_emoji_id = ?")
+            args.append(icon_id)
+
+    with db() as con:
+        con.execute(
+            f"UPDATE products SET {', '.join(sets)} WHERE id = ?",
+            (*args, pid)
+        )
+
+    clear_state(user_id, PRODUCT_EDIT)
+    log.info("product %s: %s updated (source=%s, len=%s)",
+             pid, field, source, len(value))
+
+    text, markup = _product_admin_card(_get_active_product(pid))
+    await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
+    return True
+
+
+# =========================
 # РЕДАКТИРОВАНИЕ ДОКУМЕНТОВ
 # =========================
 
@@ -1285,6 +1561,9 @@ async def receive_text(message: Message):
 
     # Сначала проверяем, идёт ли добавление товара.
     if await process_product_add(message):
+        return
+
+    if await process_product_edit(message):
         return
 
     # Затем проверяем редактирование документов.
@@ -1962,13 +2241,15 @@ async def on_error(event: ErrorEvent):
 
 @dp.message(F.from_user.id == ADMIN_ID, ~F.text)
 async def admin_non_text_during_state(message: Message):
-    if ADMIN_ID and get_state(message.from_user.id, PRODUCT):
+    if ADMIN_ID and (get_state(message.from_user.id, PRODUCT)
+                     or get_state(message.from_user.id, PRODUCT_EDIT)):
         # Текст мог прийти не в message.text (rich message, caption).
         text, _, source = extract_message_text(message)
 
         if text.strip() and not text.strip().startswith("/"):
             log.info("text recovered from %s, len=%s", source, len(text))
-            await process_product_add(message)
+            if not await process_product_add(message):
+                await process_product_edit(message)
             return
 
         log_rejected_message(message, "no_text_in_message")
