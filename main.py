@@ -1,4 +1,3 @@
-
 import asyncio
 import os
 import sqlite3
@@ -37,7 +36,6 @@ if not TOKEN:
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
-# Состояние редактирования документов
 admin_document_states = {}
 
 
@@ -143,36 +141,45 @@ def is_admin(user_id):
     return ADMIN_ID != 0 and user_id == ADMIN_ID
 
 
+# =========================
+# АДМИН-ПАНЕЛЬ
+# =========================
+
 def admin_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
                 text="🛡 Изменить политику",
-                callback_data="admin_edit:privacy"
+                callback_data="admin_edit:privacy",
+                style="success"
             )
         ],
         [
             InlineKeyboardButton(
                 text="📚 Изменить соглашение",
-                callback_data="admin_edit:rules"
+                callback_data="admin_edit:rules",
+                style="success"
             )
         ],
         [
             InlineKeyboardButton(
                 text="👁 Просмотреть документы",
-                callback_data="admin_documents"
+                callback_data="admin_documents",
+                style="primary"
             )
         ],
         [
             InlineKeyboardButton(
                 text="📦 Последние заявки",
-                callback_data="admin_orders"
+                callback_data="admin_orders",
+                style="primary"
             )
         ],
         [
             InlineKeyboardButton(
                 text="⬅️ Главное меню",
-                callback_data="home"
+                callback_data="home",
+                style="primary"
             )
         ]
     ])
@@ -183,19 +190,22 @@ def document_admin_menu():
         [
             InlineKeyboardButton(
                 text="🛡 Политика",
-                callback_data="admin_view:privacy"
+                callback_data="admin_view:privacy",
+                style="primary"
             )
         ],
         [
             InlineKeyboardButton(
                 text="📚 Соглашение",
-                callback_data="admin_view:rules"
+                callback_data="admin_view:rules",
+                style="primary"
             )
         ],
         [
             InlineKeyboardButton(
                 text="⬅️ В админ-панель",
-                callback_data="admin_back"
+                callback_data="admin_back",
+                style="primary"
             )
         ]
     ])
@@ -210,33 +220,39 @@ def main_menu():
         [
             InlineKeyboardButton(
                 text="🛒 Магазин",
-                callback_data="shop"
+                callback_data="shop",
+                style="success"
             ),
             InlineKeyboardButton(
                 text="➕ Пополнить баланс",
-                callback_data="balance"
+                callback_data="balance",
+                style="success"
             )
         ],
         [
             InlineKeyboardButton(
                 text="💼 Профиль",
-                callback_data="profile"
+                callback_data="profile",
+                style="primary"
             ),
             InlineKeyboardButton(
                 text="ℹ️ Помощь",
-                callback_data="help"
+                callback_data="help",
+                style="primary"
             )
         ],
         [
             InlineKeyboardButton(
                 text="🛡 Политика конфиденциальности",
-                callback_data="privacy"
+                callback_data="privacy",
+                style="primary"
             )
         ],
         [
             InlineKeyboardButton(
                 text="📚 Пользовательское соглашение",
-                callback_data="rules"
+                callback_data="rules",
+                style="primary"
             )
         ]
     ])
@@ -247,7 +263,8 @@ def back_menu():
         [
             InlineKeyboardButton(
                 text="⬅️ Назад в меню",
-                callback_data="home"
+                callback_data="home",
+                style="primary"
             )
         ]
     ])
@@ -259,12 +276,14 @@ def categories_menu(categories):
     for category in categories:
         builder.button(
             text=f"📦 {category}",
-            callback_data=f"cat:{category}"
+            callback_data=f"cat:{category}",
+            style="primary"
         )
 
     builder.button(
         text="⬅️ Назад",
-        callback_data="home"
+        callback_data="home",
+        style="primary"
     )
 
     builder.adjust(2)
@@ -277,12 +296,14 @@ def products_menu(products, category):
     for product in products:
         builder.button(
             text=f"{product['title']} — {product['price']} ₽",
-            callback_data=f"product:{product['id']}"
+            callback_data=f"product:{product['id']}",
+            style="primary"
         )
 
     builder.button(
         text="⬅️ К категориям",
-        callback_data="shop"
+        callback_data="shop",
+        style="primary"
     )
 
     builder.adjust(1)
@@ -294,13 +315,15 @@ def product_menu(product_id):
         [
             InlineKeyboardButton(
                 text="🛒 Оформить заявку",
-                callback_data=f"buy:{product_id}"
+                callback_data=f"buy:{product_id}",
+                style="success"
             )
         ],
         [
             InlineKeyboardButton(
                 text="⬅️ Назад в магазин",
-                callback_data="shop"
+                callback_data="shop",
+                style="primary"
             )
         ]
     ])
@@ -417,7 +440,7 @@ async def cancel_document_edit(message: Message):
         await message.answer("Сейчас ничего не редактируется.")
 
 
-@dp.message(F.text)
+@dp.message(F.text & ~F.text.startswith("/"))
 async def receive_document_text(message: Message):
     user_id = message.from_user.id
 
@@ -479,10 +502,10 @@ async def admin_view_document(callback: CallbackQuery):
     if document_name not in ("privacy", "rules"):
         return
 
-    text = get_document(document_name)
+    document_text = get_document(document_name)
 
     await callback.message.answer(
-        text[:4000],
+        document_text[:4000],
         reply_markup=document_admin_menu()
     )
 
