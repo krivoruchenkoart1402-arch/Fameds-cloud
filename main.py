@@ -23,7 +23,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 BASE_DIR = Path(__file__).resolve().parent
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
-DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "gold_store.db"))
+DB_PATH = os.getenv("DB_PATH") or "/data/gold_store.db"
 BANNER_PATH = BASE_DIR / "banner.jpg"
 
 CHANNEL_LINK = "https://t.me/goldesstore"
@@ -52,9 +52,18 @@ product_add_states = {}
 # =========================
 
 def db():
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
     return con
+
+
+def migrate_db(con):
+    columns = [row["name"] for row in con.execute("PRAGMA table_info(products)")]
+    if "sold" not in columns:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN sold INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def init_db():
@@ -89,6 +98,8 @@ def init_db():
                 content TEXT NOT NULL
             )
         """)
+
+        migrate_db(con)
 
         default_documents = {
             "privacy": (
@@ -951,7 +962,8 @@ async def product_card(callback: CallbackQuery):
         f"📦 {product['title']}\n\n"
         f"{product['description']}\n\n"
         f"💰 Цена: {product['price']} ₽\n"
-        f"📊 Наличие: {product['stock']}"
+        f"📊 Наличие: {product['stock']}\n"
+        f"🔥 Продано: {product['sold']}"
     )
 
     await callback.message.answer(
@@ -1029,7 +1041,14 @@ async def buy_product(callback: CallbackQuery):
                 f"Цена: {product['price']} ₽\n"
                 f"Покупатель: {user.full_name}\n"
                 f"ID: {user.id}\n"
-                f"Username: @{user.username or 'не указан'}"
+                f"Username: @{user.username or 'не указан'}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text=f"✅ Подтвердить №{order_id}",
+                        callback_data=f"confirm_order:{order_id}",
+                        style="success"
+                    )
+                ]])
             )
         except Exception as error:
             print(f"Не удалось отправить уведомление админу: {error}")
@@ -1204,7 +1223,47 @@ async def send_orders(message: Message):
             f"Статус: {order['status']}\n\n"
         )
 
-    await message.answer(text)
+    builder = InlineKeyboardBuilder()
+    for order in orders:
+        if order["status"] == "new":
+            builder.row(InlineKeyboardButton(
+                text=f"✅ Подтвердить №{order['id']}",
+                callback_data=f"confirm_order:{order['id']}",
+                style="success"
+            ))
+
+    await message.answer(text, reply_markup=builder.as_markup())
+
+
+@dp.callback_query(F.data.startswith("confirm_order:"))
+async def confirm_order(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    try:
+        order_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    with db() as con:
+        changed = con.execute(
+            "UPDATE orders SET status = 'confirmed' "
+            "WHERE id = ? AND status = 'new'",
+            (order_id,)
+        ).rowcount
+
+        if changed:
+            con.execute("""
+                UPDATE products SET sold = sold + 1
+                WHERE id = (SELECT product_id FROM orders WHERE id = ?)
+            """, (order_id,))
+
+    if changed:
+        await callback.answer(f"Заказ №{order_id} подтверждён.", show_alert=True)
+    else:
+        await callback.answer("Заказ уже обработан или не найден.", show_alert=True)
 
 
 @dp.message(Command("orders"))
