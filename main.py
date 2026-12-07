@@ -9,6 +9,8 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.exceptions import (
+    TelegramForbiddenError,
+    TelegramRetryAfter,
     TelegramAPIError,
     TelegramBadRequest,
     TelegramConflictError,
@@ -93,6 +95,7 @@ dp = Dispatcher()
 PRODUCT = "product"
 DOCUMENT = "document"
 PRODUCT_EDIT = "product_edit"
+RESTOCK = "restock"
 EDIT_FIELDS = {
     "title": "название",
     "description": "описание",
@@ -426,6 +429,20 @@ def migrate_db(con):
         con.execute(
             "ALTER TABLE products ADD COLUMN icon_custom_emoji_id TEXT"
         )
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+    # Покупатели, которые уже делали заказы, получают рассылки сразу.
+    con.execute("""
+        INSERT OR IGNORE INTO users (user_id, username, created_at)
+        SELECT user_id, MAX(username), MIN(created_at)
+        FROM orders GROUP BY user_id
+    """)
 
     con.execute("""
         CREATE TABLE IF NOT EXISTS category_icons (
@@ -811,6 +828,13 @@ def admin_menu():
                 text="➕ Добавить товар",
                 callback_data="admin_add_product",
                 style="primary"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📥 Пополнить товар",
+                callback_data="admin_restock",
+                style="success"
             )
         ],
         [
@@ -1504,6 +1528,274 @@ async def process_product_edit(message: Message):
 
 
 # =========================
+# ПОПОЛНЕНИЕ ТОВАРА И РАССЫЛКА
+# =========================
+
+class RegisterUserMiddleware(BaseMiddleware):
+    """Запоминает пользователей, чтобы можно было сделать рассылку."""
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+
+        if user and not user.is_bot:
+            try:
+                with db() as con:
+                    con.execute("""
+                        INSERT INTO users (user_id, username, created_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            username = excluded.username
+                    """, (user.id, user.username,
+                          datetime.utcnow().isoformat()))
+            except Exception:
+                log.exception("Не удалось сохранить пользователя")
+
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(RegisterUserMiddleware())
+dp.callback_query.outer_middleware(RegisterUserMiddleware())
+
+_background_tasks = set()
+
+
+@dp.callback_query(F.data == "admin_restock")
+async def admin_restock(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    with db() as con:
+        products = con.execute(
+            "SELECT id, title, stock FROM products "
+            "WHERE active = 1 ORDER BY id DESC LIMIT 60"
+        ).fetchall()
+
+    if not products:
+        await callback.message.answer("Товаров пока нет.")
+        return
+
+    builder = InlineKeyboardBuilder()
+
+    for pr in products:
+        builder.button(
+            text=_short(f"{pr['title']} · {pr['stock']} шт."),
+            callback_data=f"admin_rs:{pr['id']}",
+            style="primary"
+        )
+
+    builder.button(
+        text="⬅️ Админ-панель", callback_data="admin_back", style="primary"
+    )
+    builder.adjust(1)
+
+    await callback.message.answer(
+        "📥 Какой товар пополнить?", reply_markup=builder.as_markup()
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_rs:"))
+async def admin_restock_pick(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    try:
+        product = _get_active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+
+    if not product:
+        await callback.message.answer("Товар не найден.")
+        return
+
+    uid = callback.from_user.id
+    clear_state(uid, PRODUCT)
+    clear_state(uid, PRODUCT_EDIT)
+    set_state(uid, RESTOCK, "qty", {"id": product["id"]})
+    await callback.message.answer(
+        f"📥 {product['title']}\n"
+        f"Сейчас в наличии: {product['stock']}, цена {product['price']} ₽.\n\n"
+        "Сколько штук добавить? Отправь целое число.\n\n"
+        "Для отмены отправь /cancel"
+    )
+
+
+async def process_restock_qty(message: Message):
+    user_id = message.from_user.id
+    state = get_state(user_id, RESTOCK)
+
+    if not state:
+        return False
+
+    pid = (state.get("data") or {}).get("id")
+
+    if state.get("broken") or not pid:
+        clear_state(user_id, RESTOCK)
+        await message.answer("⚠️ Не удалось продолжить. Начни из /admin.")
+        return True
+
+    value = (message.text or "").strip()
+
+    try:
+        qty = int(value)
+        if qty <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("⚠️ Введи целое число больше нуля.")
+        return True
+
+    product = _get_active_product(pid)
+    clear_state(user_id, RESTOCK)
+
+    if not product:
+        await message.answer("Товар не найден.")
+        return True
+
+    with db() as con:
+        total_users = con.execute(
+            "SELECT COUNT(*) FROM users WHERE user_id != ?", (user_id,)
+        ).fetchone()[0]
+
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=f"📣 Пополнить и оповестить ({total_users})",
+        callback_data=f"admin_rsok:{pid}:{qty}:1", style="success"
+    )
+    builder.button(
+        text="📥 Пополнить без рассылки",
+        callback_data=f"admin_rsok:{pid}:{qty}:0", style="primary"
+    )
+    builder.button(
+        text="⬅️ Отмена", callback_data="admin_back", style="primary"
+    )
+    builder.adjust(1)
+
+    await message.answer(
+        f"{product['title']}: +{qty} шт. "
+        f"(будет {product['stock'] + qty}), цена {product['price']} ₽.\n\n"
+        f"Рассылка уйдёт {total_users} пользователям.",
+        reply_markup=builder.as_markup()
+    )
+    return True
+
+
+def restock_text(product, qty):
+    return compose(
+        "📦 ",
+        (product["title"], parse_entities(product["title_entities"])),
+        f" — пополнение!\n\n➕ Добавлено: {qty} шт.\n"
+        f"💰 Цена: {product['price']} ₽\n"
+        f"📊 В наличии: {product['stock']}"
+    )
+
+
+async def broadcast_restock(admin_id, product, qty):
+    text, ents = restock_text(product, qty)
+    entities = to_message_entities(ents, text)
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="🛒 Открыть товар",
+            callback_data=f"product:{product['id']}",
+            style="primary"
+        )
+    ]])
+
+    with db() as con:
+        ids = [r["user_id"] for r in con.execute(
+            "SELECT user_id FROM users WHERE user_id != ?", (admin_id,)
+        )]
+
+    sent = blocked = failed = 0
+
+    for uid in ids:
+        try:
+            try:
+                await bot.send_message(uid, text, entities=entities,
+                                       reply_markup=markup)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                await bot.send_message(uid, text, entities=entities,
+                                       reply_markup=markup)
+            sent += 1
+        except TelegramForbiddenError:
+            blocked += 1
+        except Exception:
+            failed += 1
+            log.exception("рассылка: не доставлено user=%s", uid)
+
+        await asyncio.sleep(0.05)
+
+    log.info("restock broadcast product=%s sent=%s blocked=%s failed=%s",
+             product["id"], sent, blocked, failed)
+
+    try:
+        await bot.send_message(
+            admin_id,
+            f"📣 Рассылка завершена: доставлено {sent}, "
+            f"заблокировали бота {blocked}, ошибок {failed}."
+        )
+    except Exception:
+        log.exception("Не удалось отправить отчёт о рассылке")
+
+
+@dp.callback_query(F.data.startswith("admin_rsok:"))
+async def admin_restock_confirm(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    try:
+        _, pid, qty, notify = callback.data.split(":")
+        pid, qty, notify = int(pid), int(qty), notify == "1"
+        if qty <= 0:
+            raise ValueError
+    except ValueError:
+        return
+
+    # Убираем кнопки, чтобы повторное нажатие не пополнило дважды.
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    with db() as con:
+        cur = con.execute(
+            "UPDATE products SET stock = stock + ? "
+            "WHERE id = ? AND active = 1", (qty, pid)
+        )
+
+    product = _get_active_product(pid)
+
+    if not cur.rowcount or not product:
+        await callback.message.answer("Товар не найден.")
+        return
+
+    log.info("restock product=%s +%s -> %s notify=%s",
+             pid, qty, product["stock"], notify)
+
+    await callback.message.answer(
+        f"✅ {product['title']}: добавлено {qty}, "
+        f"в наличии {product['stock']}."
+        + ("\n📣 Рассылка запущена." if notify else "")
+    )
+
+    if notify:
+        task = asyncio.create_task(
+            broadcast_restock(callback.from_user.id, product, qty)
+        )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+
+# =========================
 # РЕДАКТИРОВАНИЕ ДОКУМЕНТОВ
 # =========================
 
@@ -1564,6 +1856,9 @@ async def receive_text(message: Message):
         return
 
     if await process_product_edit(message):
+        return
+
+    if await process_restock_qty(message):
         return
 
     # Затем проверяем редактирование документов.
