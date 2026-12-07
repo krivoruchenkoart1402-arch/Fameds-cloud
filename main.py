@@ -631,6 +631,22 @@ def product_icon(product):
     return None, title
 
 
+def category_key(name):
+    """Название без ведущих эмодзи/символов и регистра: «🤖ChatGPT» и
+    «ChatGPT» считаются одной категорией при подборе иконки."""
+    i = 0
+    while i < len(name) and not name[i].isalnum():
+        i += 1
+    return name[i:].strip().casefold()
+
+
+def strip_leading_symbols(name):
+    i = 0
+    while i < len(name) and not name[i].isalnum():
+        i += 1
+    return name[i:].strip() or name
+
+
 def get_category_icons():
     with db() as con:
         return {
@@ -909,7 +925,8 @@ def categories_menu(categories, use_icons=True):
     for category in categories:
         icon_id = icons.get(category)
         builder.button(
-            text=category if icon_id else f"📦 {category}",
+            text=strip_leading_symbols(category) if icon_id
+            else f"📦 {category}",
             callback_data=f"cat:{category}",
             style="primary",
             **_icon_kwargs(icon_id, use_icons)
@@ -1408,8 +1425,12 @@ async def category_icon_cmd(message: Message):
 
     if tail.strip() == "-":
         with db() as con:
-            con.execute("DELETE FROM category_icons WHERE category = ?",
-                        (name,))
+            for r in con.execute("SELECT category FROM category_icons"):
+                if category_key(r["category"]) == category_key(name):
+                    con.execute(
+                        "DELETE FROM category_icons WHERE category = ?",
+                        (r["category"],)
+                    )
         await message.answer("✅ Иконка категории убрана.")
         return
 
@@ -1423,12 +1444,34 @@ async def category_icon_cmd(message: Message):
         return
 
     with db() as con:
-        con.execute(
-            "INSERT OR REPLACE INTO category_icons VALUES (?, ?)",
-            (name, icon_id)
-        )
+        existing = [
+            r["category"] for r in con.execute(
+                "SELECT DISTINCT category FROM products"
+            )
+        ]
+        targets = [
+            c for c in existing
+            if c == name or category_key(c) == category_key(name)
+        ]
 
-    await message.answer("✅ Иконка категории сохранена.")
+        if not targets:
+            log.warning("category_icon: категория %r не найдена", name)
+            await message.answer(
+                "⚠️ Категория не найдена. Существующие: "
+                + (", ".join(existing) or "нет")
+            )
+            return
+
+        for c in targets:
+            con.execute(
+                "INSERT OR REPLACE INTO category_icons VALUES (?, ?)",
+                (c, icon_id)
+            )
+
+    log.info("category_icon saved for %s", targets)
+    await message.answer(
+        "✅ Иконка категории сохранена: " + ", ".join(targets)
+    )
 
 
 # =========================
