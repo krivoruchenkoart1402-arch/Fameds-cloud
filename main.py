@@ -1,4 +1,5 @@
 import asyncio
+import aiohttp
 import json
 import logging
 import os
@@ -442,6 +443,23 @@ def migrate_db(con):
         INSERT OR IGNORE INTO users (user_id, username, created_at)
         SELECT user_id, MAX(username), MIN(created_at)
         FROM orders GROUP BY user_id
+    """)
+
+    ucols = [row["name"] for row in con.execute("PRAGMA table_info(users)")]
+    if "balance" not in ucols:
+        con.execute(
+            "ALTER TABLE users ADD COLUMN balance INTEGER NOT NULL DEFAULT 0"
+        )
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS topups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            tx_id TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL
+        )
     """)
 
     con.execute("""
@@ -1967,6 +1985,21 @@ async def cancel_edit(message: Message):
         await message.answer("Сейчас ничего не редактируется.")
 
 
+def _in_topup(message: Message):
+    return bool(message.from_user
+                and get_state(message.from_user.id, TOPUP))
+
+
+@dp.message(F.text & ~F.text.startswith("/"), _in_topup)
+async def topup_amount_text(message: Message):
+    digits = message.text.strip().replace(" ", "")
+    if not digits.isdigit():
+        await message.answer("⚠️ Отправь сумму числом, например 750.")
+        return
+    clear_state(message.from_user.id, TOPUP)
+    await start_topup(message, message.from_user, int(digits))
+
+
 @dp.message(F.text & ~F.text.startswith("/"))
 async def receive_text(message: Message):
     user_id = message.from_user.id
@@ -2324,6 +2357,92 @@ async def product_card(callback: CallbackQuery):
 # ОФОРМЛЕНИЕ ЗАЯВКИ
 # =========================
 
+async def buy_with_balance(callback, product):
+    user = callback.from_user
+    price = product["price"]
+    balance_now = get_balance(user.id)
+
+    if balance_now < price:
+        await callback.message.answer(
+            f"💰 Не хватает средств.\n\n"
+            f"Цена: {price} ₽\nНа балансе: {balance_now} ₽\n"
+            f"Нужно пополнить минимум на {price - balance_now} ₽.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="➕ Пополнить баланс", callback_data="balance",
+                    style="success"
+                )],
+                [InlineKeyboardButton(
+                    text="⬅️ Назад в меню", callback_data="home"
+                )],
+            ])
+        )
+        return
+
+    with db() as con:
+        paid = con.execute(
+            "UPDATE users SET balance = balance - ? "
+            "WHERE user_id = ? AND balance >= ?",
+            (price, user.id, price)
+        ).rowcount
+        took = con.execute(
+            "UPDATE products SET stock = stock - 1 "
+            "WHERE id = ? AND active = 1 AND stock > 0", (product["id"],)
+        ).rowcount if paid else 0
+
+        if not (paid and took):
+            con.rollback()
+            ok = False
+        else:
+            order_id = con.execute("""
+                INSERT INTO orders (user_id, username, product_id, total,
+                                    status, created_at)
+                VALUES (?, ?, ?, ?, 'new', ?)
+            """, (
+                user.id, user.username or "", product["id"], price,
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            )).lastrowid
+            ok = True
+
+    if not ok:
+        await callback.message.answer(
+            "⚠️ Не удалось оформить покупку: товар закончился "
+            "или недостаточно средств. Деньги не списаны.",
+            reply_markup=back_menu()
+        )
+        return
+
+    await callback.message.answer(
+        f"✅ Заказ №{order_id} оплачен с баланса!\n\n"
+        f"📦 Товар: {product['title']}\n"
+        f"💰 Списано: {price} ₽\n"
+        f"💳 Остаток: {get_balance(user.id)} ₽\n\n"
+        "Администратор скоро выдаст товар.",
+        reply_markup=back_menu()
+    )
+
+    if ADMIN_ID:
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"🛒 Оплаченный заказ №{order_id} (с баланса)\n\n"
+                f"Товар: {product['title']}\n"
+                f"Сумма: {price} ₽\n"
+                f"Покупатель: {user.full_name}\n"
+                f"ID: {user.id}\n"
+                f"Username: @{user.username or 'не указан'}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text=f"✅ Подтвердить №{order_id}",
+                        callback_data=f"confirm_order:{order_id}",
+                        style="success"
+                    )
+                ]])
+            )
+        except Exception:
+            log.exception("Не удалось отправить уведомление админу")
+
+
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy_product(callback: CallbackQuery):
     await callback.answer()
@@ -2334,6 +2453,16 @@ async def buy_product(callback: CallbackQuery):
         return
 
     user = callback.from_user
+
+    with db() as con:
+        product = con.execute("""
+            SELECT * FROM products
+            WHERE id = ? AND active = 1
+        """, (product_id,)).fetchone()
+
+    if product and product["stock"] > 0 and platega_enabled():
+        await buy_with_balance(callback, product)
+        return
 
     with db() as con:
         product = con.execute("""
@@ -2419,11 +2548,12 @@ async def profile(callback: CallbackQuery):
             WHERE user_id = ?
         """, (user_id,)).fetchone()["count"]
 
+    balance_rub = get_balance(user_id)
     text = (
         "💼 Твой профиль\n\n"
         f"🆔 ID: {user_id}\n"
         f"📦 Заявок: {orders}\n"
-        "💰 Баланс: не подключён"
+        f"💰 Баланс: {balance_rub} ₽"
     )
 
     await callback.message.answer(
@@ -2436,16 +2566,276 @@ async def profile(callback: CallbackQuery):
 # ПОПОЛНЕНИЕ БАЛАНСА
 # =========================
 
+PLATEGA_MERCHANT_ID = os.getenv("PLATEGA_MERCHANT_ID", "").strip()
+PLATEGA_SECRET = os.getenv("PLATEGA_SECRET", "").strip()
+PLATEGA_BASE_URL = (
+    os.getenv("PLATEGA_BASE_URL") or "https://api.payplatform.cc"
+).rstrip("/")
+TOPUP_MIN, TOPUP_MAX = 50, 50000
+TOPUP_AMOUNTS = (100, 300, 500, 1000)
+TOPUP_TTL_HOURS = 2
+TOPUP = "topup"
+
+
+def platega_enabled():
+    return bool(PLATEGA_MERCHANT_ID and PLATEGA_SECRET)
+
+
+def _platega_headers():
+    return {
+        "X-MerchantId": PLATEGA_MERCHANT_ID,
+        "X-Secret": PLATEGA_SECRET,
+        "Content-Type": "application/json",
+    }
+
+
+async def platega_create(user_id, username, amount):
+    payload = {
+        "paymentDetails": {"amount": amount, "currency": "RUB"},
+        "description": f"Пополнение баланса Gold Store, {amount} ₽",
+        "payload": str(user_id),
+        "metadata": {
+            "userId": str(user_id),
+            "userName": f"@{username}" if username else "",
+            "user_email": f"{user_id}@telegram.org",
+        },
+    }
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20)
+    ) as http:
+        async with http.post(
+            f"{PLATEGA_BASE_URL}/v2/transaction/process",
+            json=payload, headers=_platega_headers()
+        ) as resp:
+            body = await resp.json(content_type=None)
+            if resp.status != 200:
+                log.error("Platega create: HTTP %s %s", resp.status, body)
+                raise RuntimeError(f"Platega HTTP {resp.status}")
+            return body
+
+
+async def platega_status(tx_id):
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20)
+    ) as http:
+        async with http.get(
+            f"{PLATEGA_BASE_URL}/transaction/{tx_id}",
+            headers=_platega_headers()
+        ) as resp:
+            if resp.status != 200:
+                log.warning("Platega status: HTTP %s", resp.status)
+                return None
+            body = await resp.json(content_type=None)
+            return (body or {}).get("status")
+
+
+def get_balance(user_id):
+    with db() as con:
+        row = con.execute(
+            "SELECT balance FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return row["balance"] if row else 0
+
+
+def topup_amounts_menu():
+    builder = InlineKeyboardBuilder()
+    for amount in TOPUP_AMOUNTS:
+        builder.button(
+            text=f"{amount} ₽", callback_data=f"topup:{amount}",
+            style="success"
+        )
+    builder.button(text="✏️ Другая сумма", callback_data="topup_custom")
+    builder.button(text="⬅️ Назад в меню", callback_data="home")
+    builder.adjust(2, 2, 1, 1)
+    return builder.as_markup()
+
+
 @dp.callback_query(F.data == "balance")
 async def balance(callback: CallbackQuery):
     await callback.answer()
+    clear_state(callback.from_user.id, TOPUP)
+
+    if not platega_enabled():
+        await callback.message.answer(
+            "➕ Пополнение баланса\n\n"
+            "Платёжная система пока не подключена.\n"
+            "Сейчас можно только оформить заявку на товар.",
+            reply_markup=back_menu()
+        )
+        return
 
     await callback.message.answer(
-        "➕ Пополнение баланса\n\n"
-        "Платёжная система пока не подключена.\n"
-        "Сейчас можно только оформить заявку на товар.",
-        reply_markup=back_menu()
+        f"💰 Твой баланс: {get_balance(callback.from_user.id)} ₽\n\n"
+        "Выбери сумму пополнения:",
+        reply_markup=topup_amounts_menu()
     )
+
+
+async def start_topup(message, user, amount):
+    if not platega_enabled():
+        await message.answer("Платёжная система не подключена.")
+        return
+    if not TOPUP_MIN <= amount <= TOPUP_MAX:
+        await message.answer(
+            f"⚠️ Сумма от {TOPUP_MIN} до {TOPUP_MAX} ₽."
+        )
+        return
+
+    try:
+        tx = await platega_create(user.id, user.username, amount)
+        tx_id, url = tx["transactionId"], tx["url"]
+    except Exception:
+        log.exception("Не удалось создать платёж Platega")
+        await message.answer(
+            "⚠️ Не удалось создать платёж. Попробуй позже.",
+            reply_markup=back_menu()
+        )
+        return
+
+    with db() as con:
+        topup_id = con.execute(
+            "INSERT INTO topups (user_id, tx_id, amount, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (user.id, tx_id, amount, datetime.utcnow().isoformat())
+        ).lastrowid
+
+    await message.answer(
+        f"💳 Пополнение на {amount} ₽\n\n"
+        "Нажми «Оплатить». Баланс пополнится автоматически "
+        "после оплаты (ссылка действует 15 минут).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Оплатить", url=url)],
+            [InlineKeyboardButton(
+                text="🔄 Проверить оплату",
+                callback_data=f"topup_check:{topup_id}"
+            )],
+        ])
+    )
+
+
+@dp.callback_query(F.data.startswith("topup:"))
+async def topup_amount(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        amount = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        return
+    clear_state(callback.from_user.id, TOPUP)
+    await start_topup(callback.message, callback.from_user, amount)
+
+
+@dp.callback_query(F.data == "topup_custom")
+async def topup_custom(callback: CallbackQuery):
+    await callback.answer()
+    set_state(callback.from_user.id, TOPUP, "amount", {})
+    await callback.message.answer(
+        f"Отправь сумму пополнения числом ({TOPUP_MIN}–{TOPUP_MAX} ₽)."
+    )
+
+
+async def credit_topup(topup_id):
+    """Начисляет оплаченное пополнение ровно один раз."""
+    with db() as con:
+        row = con.execute(
+            "SELECT * FROM topups WHERE id = ?", (topup_id,)
+        ).fetchone()
+        if not row:
+            return None
+        changed = con.execute(
+            "UPDATE topups SET status = 'paid' "
+            "WHERE id = ? AND status = 'pending'", (topup_id,)
+        ).rowcount
+        if not changed:
+            return None
+        con.execute(
+            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+            (row["amount"], row["user_id"])
+        )
+    return row
+
+
+async def notify_credited(row):
+    try:
+        await bot.send_message(
+            row["user_id"],
+            f"✅ Баланс пополнен на {row['amount']} ₽.\n"
+            f"💰 Сейчас на балансе: {get_balance(row['user_id'])} ₽",
+            reply_markup=back_menu()
+        )
+    except Exception:
+        log.exception("Не удалось уведомить о пополнении")
+
+
+@dp.callback_query(F.data.startswith("topup_check:"))
+async def topup_check(callback: CallbackQuery):
+    try:
+        topup_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    with db() as con:
+        row = con.execute(
+            "SELECT * FROM topups WHERE id = ? AND user_id = ?",
+            (topup_id, callback.from_user.id)
+        ).fetchone()
+
+    if not row:
+        await callback.answer("Платёж не найден.", show_alert=True)
+        return
+    if row["status"] == "paid":
+        await callback.answer("Уже зачислено.", show_alert=True)
+        return
+
+    status = await platega_status(row["tx_id"])
+    if status == "CONFIRMED":
+        credited = await credit_topup(topup_id)
+        await callback.answer()
+        if credited:
+            await notify_credited(credited)
+    elif status in ("CANCELED", "CHARGEBACKED"):
+        with db() as con:
+            con.execute(
+                "UPDATE topups SET status = 'canceled' "
+                "WHERE id = ? AND status = 'pending'", (topup_id,)
+            )
+        await callback.answer("Платёж отменён.", show_alert=True)
+    else:
+        await callback.answer("Оплата ещё не поступила.", show_alert=True)
+
+
+async def topup_poller():
+    """Раз в 15 секунд проверяет неоплаченные пополнения в Platega."""
+    while True:
+        await asyncio.sleep(15)
+        if not platega_enabled():
+            continue
+        try:
+            since = (datetime.utcnow()
+                     - timedelta(hours=TOPUP_TTL_HOURS)).isoformat()
+            with db() as con:
+                con.execute(
+                    "UPDATE topups SET status = 'expired' "
+                    "WHERE status = 'pending' AND created_at < ?", (since,)
+                )
+                pending = con.execute(
+                    "SELECT id, tx_id FROM topups WHERE status = 'pending'"
+                ).fetchall()
+            for row in pending:
+                status = await platega_status(row["tx_id"])
+                if status == "CONFIRMED":
+                    credited = await credit_topup(row["id"])
+                    if credited:
+                        await notify_credited(credited)
+                elif status in ("CANCELED", "CHARGEBACKED"):
+                    with db() as con:
+                        con.execute(
+                            "UPDATE topups SET status = 'canceled' "
+                            "WHERE id = ? AND status = 'pending'",
+                            (row["id"],)
+                        )
+        except Exception:
+            log.exception("Ошибка проверки пополнений")
 
 
 # =========================
@@ -2780,6 +3170,10 @@ async def main():
     log.info("Чат для проверки: %s", CHAT_ID)
 
     await notify_pending_states()
+
+    log.info("Platega подключена: %s", platega_enabled())
+    poller = asyncio.create_task(topup_poller())
+    _background_tasks.add(poller)
 
     try:
         await dp.start_polling(bot)
