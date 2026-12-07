@@ -1686,11 +1686,10 @@ async def process_restock_qty(message: Message):
 
 def restock_text(product, qty):
     return compose(
-        "📦 ",
         (product["title"], parse_entities(product["title_entities"])),
-        f" — пополнение!\n\n➕ Добавлено: {qty} шт.\n"
-        f"💰 Цена: {product['price']} ₽\n"
-        f"📊 В наличии: {product['stock']}"
+        f"\n✅ Добавлено: {qty}\n"
+        f"📦 В наличии: {product['stock']}\n"
+        f"💰 Цена: {product['price']} ₽"
     )
 
 
@@ -1700,7 +1699,7 @@ async def broadcast_restock(admin_id, product, qty):
 
     markup = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(
-            text="🛒 Открыть товар",
+            text="🛒 Купить сейчас",
             callback_data=f"product:{product['id']}",
             style="primary"
         )
