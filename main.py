@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import sqlite3
 from datetime import datetime
@@ -39,6 +40,9 @@ except ValueError:
 
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в переменных Railway")
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("goldstore")
 
 bot = Bot(TOKEN)
 dp = Dispatcher()
@@ -586,13 +590,16 @@ async def admin_add_product(callback: CallbackQuery):
 
     await callback.answer()
 
+    # Только один активный диалог на администратора.
+    admin_document_states.pop(callback.from_user.id, None)
     product_add_states[callback.from_user.id] = {
         "step": "category"
     }
 
     await callback.message.answer(
         "➕ Добавление товара\n\n"
-        "Шаг 1/5. Отправь категорию товара.\n\n"
+        "Шаг 1/5. Отправь категорию товара "
+        "(например: Аккаунты). Название — на следующем шаге.\n\n"
         "Для отмены отправь /cancel"
     )
 
@@ -606,16 +613,19 @@ async def process_product_add(message: Message):
 
     value = (message.text or "").strip()
 
-    if value == "/cancel":
+    if value.split("@")[0] == "/cancel":
         product_add_states.pop(user_id, None)
         await message.answer("❌ Добавление товара отменено.")
         return True
 
     if not value:
-        await message.answer("⚠️ Отправь текст.")
+        await message.answer(
+            "⚠️ Нужен текст. Отправь обычное текстовое сообщение "
+            "или /cancel для отмены."
+        )
         return True
 
-    step = state["step"]
+    step = state.get("step")
 
     if step == "category":
         state["category"] = value
@@ -678,23 +688,32 @@ async def process_product_add(message: Message):
             )
             return True
 
-        with db() as con:
-            con.execute("""
-                INSERT INTO products (
-                    category,
-                    title,
-                    description,
-                    price,
+        try:
+            with db() as con:
+                con.execute("""
+                    INSERT INTO products (
+                        category,
+                        title,
+                        description,
+                        price,
+                        stock
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                """, (
+                    state["category"],
+                    state["title"],
+                    state["description"],
+                    state["price"],
                     stock
-                )
-                VALUES (?, ?, ?, ?, ?)
-            """, (
-                state["category"],
-                state["title"],
-                state["description"],
-                state["price"],
-                stock
-            ))
+                ))
+        except Exception:
+            logger.exception("Не удалось сохранить товар в %s", DB_PATH)
+            await message.answer(
+                "❌ Не удалось сохранить товар в базу данных. "
+                "Данные не потеряны: отправь количество ещё раз "
+                "или /cancel для отмены."
+            )
+            return True
 
         product_add_states.pop(user_id, None)
 
@@ -805,6 +824,17 @@ async def receive_text(message: Message):
         "Теперь покупатели увидят обновлённую версию "
         "при нажатии соответствующей кнопки."
     )
+
+
+@dp.message(~F.text)
+async def receive_non_text(message: Message):
+    # Фото, стикеры и т.п. во время добавления товара не должны молчать.
+    if message.from_user and is_admin(message.from_user.id):
+        if message.from_user.id in product_add_states:
+            await message.answer(
+                "⚠️ Нужен текст. Отправь обычное текстовое сообщение "
+                "или /cancel для отмены."
+            )
 
 
 @dp.callback_query(F.data == "admin_documents")
