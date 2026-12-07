@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import sqlite3
 from datetime import datetime
@@ -14,6 +15,17 @@ from aiogram.types import (
     FSInputFile
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+log = logging.getLogger("goldstore")
+
+# Telegram разрешает до 4096 символов в сообщении; карточка товара
+# (название + описание + цена/наличие) должна в него помещаться.
+MAX_TITLE_LEN = 200
+MAX_DESCRIPTION_LEN = 3500
 
 
 # =========================
@@ -627,6 +639,17 @@ async def process_product_add(message: Message):
         )
 
     elif step == "title":
+        if len(value) > MAX_TITLE_LEN:
+            log.warning(
+                "Название слишком длинное: user=%s len=%s",
+                user_id, len(value)
+            )
+            await message.answer(
+                f"⚠️ Название слишком длинное ({len(value)} символов). "
+                f"Максимум {MAX_TITLE_LEN}. Отправь название короче:"
+            )
+            return True
+
         state["title"] = value
         state["step"] = "description"
 
@@ -636,6 +659,23 @@ async def process_product_add(message: Message):
         )
 
     elif step == "description":
+        log.info(
+            "Получено описание: user=%s len=%s lines=%s",
+            user_id, len(value), value.count("\n") + 1
+        )
+
+        if len(value) > MAX_DESCRIPTION_LEN:
+            log.warning(
+                "Описание слишком длинное: user=%s len=%s max=%s",
+                user_id, len(value), MAX_DESCRIPTION_LEN
+            )
+            await message.answer(
+                f"⚠️ Описание слишком длинное ({len(value)} символов). "
+                f"Допустимо не более {MAX_DESCRIPTION_LEN}. "
+                "Сократи текст и отправь снова:"
+            )
+            return True
+
         state["description"] = value
         state["step"] = "price"
 
@@ -678,23 +718,39 @@ async def process_product_add(message: Message):
             )
             return True
 
-        with db() as con:
-            con.execute("""
-                INSERT INTO products (
-                    category,
-                    title,
-                    description,
-                    price,
+        try:
+            with db() as con:
+                con.execute("""
+                    INSERT INTO products (
+                        category,
+                        title,
+                        description,
+                        price,
+                        stock
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                """, (
+                    state["category"],
+                    state["title"],
+                    state["description"],
+                    state["price"],
                     stock
-                )
-                VALUES (?, ?, ?, ?, ?)
-            """, (
-                state["category"],
-                state["title"],
-                state["description"],
-                state["price"],
-                stock
-            ))
+                ))
+        except Exception:
+            log.exception(
+                "Ошибка сохранения товара: user=%s desc_len=%s",
+                user_id, len(state.get("description", ""))
+            )
+            await message.answer(
+                "❌ Не удалось сохранить товар. Попробуй ещё раз "
+                "или отправь /cancel."
+            )
+            return True
+
+        log.info(
+            "Товар сохранён: user=%s title_len=%s desc_len=%s",
+            user_id, len(state["title"]), len(state["description"])
+        )
 
         product_add_states.pop(user_id, None)
 
@@ -966,6 +1022,13 @@ async def product_card(callback: CallbackQuery):
         f"🔥 Продано: {product['sold']}"
     )
 
+    if len(text) > 4096:
+        log.warning(
+            "Карточка товара %s длиннее 4096 (%s), обрезаю при показе",
+            product_id, len(text)
+        )
+        text = text[:4090] + "…"
+
     await callback.message.answer(
         text,
         reply_markup=product_menu(product_id)
@@ -1161,6 +1224,25 @@ async def add_product(message: Message):
         price = int(parts[3].strip())
         stock = int(parts[4].strip())
 
+        log.info(
+            "/add: user=%s desc_len=%s",
+            message.from_user.id, len(description)
+        )
+
+        if len(description) > MAX_DESCRIPTION_LEN:
+            await message.answer(
+                f"⚠️ Описание слишком длинное ({len(description)} символов). "
+                f"Допустимо не более {MAX_DESCRIPTION_LEN}."
+            )
+            return
+
+        if len(title) > MAX_TITLE_LEN:
+            await message.answer(
+                f"⚠️ Название слишком длинное ({len(title)} символов). "
+                f"Максимум {MAX_TITLE_LEN}."
+            )
+            return
+
         if (
             not category_name
             or not title
@@ -1291,6 +1373,15 @@ async def admin_orders_callback(callback: CallbackQuery):
 # =========================
 # ЗАПУСК
 # =========================
+
+@dp.error()
+async def on_error(event):
+    log.error(
+        "Необработанная ошибка: %r", event.exception,
+        exc_info=event.exception
+    )
+    return True
+
 
 async def main():
     init_db()
