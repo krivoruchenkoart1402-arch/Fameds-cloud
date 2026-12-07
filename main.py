@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import os
 import sqlite3
 from datetime import datetime
@@ -6,7 +8,9 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
+    MessageEntity,
     Message,
     CallbackQuery,
     InlineKeyboardButton,
@@ -40,11 +44,50 @@ except ValueError:
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в переменных Railway")
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+log = logging.getLogger("goldstore")
+
+
+class RedactSecrets(logging.Filter):
+    """Вырезает BOT_TOKEN из любых записей лога (включая traceback)."""
+
+    def filter(self, record):
+        if TOKEN:
+            try:
+                text = record.getMessage()
+                if TOKEN in text:
+                    record.msg = text.replace(TOKEN, "***")
+                    record.args = None
+                if record.exc_info:
+                    record.exc_text = None
+                    record.exc_text = logging.Formatter().formatException(
+                        record.exc_info
+                    ).replace(TOKEN, "***")
+                    record.exc_info = None
+            except Exception:
+                pass
+        return True
+
+
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(RedactSecrets())
+
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
+log = logging.getLogger("goldstore")
+
+# Лимиты Telegram Bot API: 4096 символов в сообщении, 100 entities на сообщение.
+MAX_MESSAGE_LEN = 4096
+MAX_ENTITIES = 100
+CARD_OVERHEAD = 300  # заголовок, цена, наличие, продано
+MAX_DESCRIPTION_LEN = MAX_MESSAGE_LEN - CARD_OVERHEAD
+
 admin_document_states = {}
-product_add_states = {}
+product_add_states = {}  # кэш; источник правды — таблица admin_states
 
 
 # =========================
@@ -64,6 +107,177 @@ def migrate_db(con):
         con.execute(
             "ALTER TABLE products ADD COLUMN sold INTEGER NOT NULL DEFAULT 0"
         )
+    if "description_entities" not in columns:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN description_entities TEXT"
+        )
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS product_custom_emojis (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            offset INTEGER NOT NULL,
+            length INTEGER NOT NULL,
+            custom_emoji_id TEXT NOT NULL,
+            fallback TEXT
+        )
+    """)
+
+
+# =========================
+# ENTITIES / PREMIUM EMOJI
+# =========================
+# Telegram считает offset/length в UTF-16 code units, а не в символах Python.
+
+def _u16len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def cut_text(text, entities, start, end):
+    """Вырезает [start:end) (в UTF-16 units) вместе с entities, сдвигая offsets."""
+    raw = text.encode("utf-16-le")
+    part = raw[start * 2:end * 2].decode("utf-16-le", errors="ignore")
+    result = []
+    for e in entities or []:
+        e_start, e_end = e.offset, e.offset + e.length
+        if e_end <= start or e_start >= end:
+            continue
+        new_start = max(e_start, start) - start
+        new_end = min(e_end, end) - start
+        data = e.model_dump(exclude_none=True)
+        data["offset"] = new_start
+        data["length"] = new_end - new_start
+        result.append(MessageEntity(**data))
+    return part, result
+
+
+def strip_text(text, entities):
+    """strip() с корректным пересчётом entities."""
+    total = _u16len(text)
+    left = _u16len(text[:len(text) - len(text.lstrip())])
+    right = total - _u16len(text[len(text.rstrip()):])
+    return cut_text(text, entities, left, right)
+
+
+def entities_to_json(entities):
+    if not entities:
+        return None
+    return json.dumps(
+        [e.model_dump(exclude_none=True) for e in entities],
+        ensure_ascii=False
+    )
+
+
+def entities_from_json(raw):
+    if not raw:
+        return []
+    try:
+        return [MessageEntity(**d) for d in json.loads(raw)]
+    except Exception:
+        log.exception("Не удалось прочитать description_entities")
+        return []
+
+
+def custom_emoji_of(text, entities):
+    """[(offset, length, custom_emoji_id, символ-fallback)]"""
+    raw = text.encode("utf-16-le")
+    return [
+        (
+            e.offset,
+            e.length,
+            e.custom_emoji_id,
+            raw[e.offset * 2:(e.offset + e.length) * 2].decode(
+                "utf-16-le", errors="ignore"
+            ),
+        )
+        for e in entities or []
+        if e.type == "custom_emoji" and e.custom_emoji_id
+    ]
+
+
+def validate_description(text, entities):
+    """Возвращает текст ошибки или None."""
+    if len(text) > MAX_DESCRIPTION_LEN:
+        return (
+            f"Описание слишком длинное: {len(text)} символов, "
+            f"максимум {MAX_DESCRIPTION_LEN}."
+        )
+    if len(entities or []) > MAX_ENTITIES:
+        return (
+            f"Слишком много форматирования/эмодзи: {len(entities)}, "
+            f"максимум {MAX_ENTITIES} на сообщение."
+        )
+    return None
+
+
+def save_product_emojis(con, product_id, text, entities):
+    con.execute(
+        "DELETE FROM product_custom_emojis WHERE product_id = ?",
+        (product_id,)
+    )
+    for offset, length, emoji_id, fallback in custom_emoji_of(text, entities):
+        con.execute(
+            "INSERT INTO product_custom_emojis "
+            "(product_id, offset, length, custom_emoji_id, fallback) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (product_id, offset, length, emoji_id, fallback)
+        )
+
+
+def insert_product(con, category, title, text, entities, price, stock):
+    cur = con.execute(
+        "INSERT INTO products (category, title, description, "
+        "description_entities, price, stock) VALUES (?, ?, ?, ?, ?, ?)",
+        (category, title, text, entities_to_json(entities), price, stock)
+    )
+    save_product_emojis(con, cur.lastrowid, text, entities)
+    return cur.lastrowid
+
+
+def build_card(product):
+    """Текст карточки + entities описания со сдвигом на заголовок."""
+    head = f"📦 {product['title']}\n\n"
+    desc = product["description"]
+    tail = (
+        f"\n\n💰 Цена: {product['price']} ₽\n"
+        f"📊 Наличие: {product['stock']}\n"
+        f"🔥 Продано: {product['sold']}"
+    )
+    shift = _u16len(head)
+    entities = []
+    for e in entities_from_json(product["description_entities"]):
+        data = e.model_dump(exclude_none=True)
+        data["offset"] += shift
+        entities.append(MessageEntity(**data))
+    return head + desc + tail, entities
+
+
+async def answer_with_entities(message, text, entities, **kwargs):
+    """Отправка с entities; при ошибке Telegram — понижение формата.
+
+    1) всё как есть (Premium-эмодзи + форматирование);
+    2) без custom_emoji (останется обычный эмодзи-символ из текста);
+    3) чистый текст.
+    Premium-эмодзи не заменяются молча: каждое понижение пишется в лог.
+    """
+    attempts = [entities]
+    no_custom = [e for e in entities if e.type != "custom_emoji"]
+    if len(no_custom) != len(entities):
+        attempts.append(no_custom)
+    if no_custom:
+        attempts.append([])
+    last_error = None
+    for i, ents in enumerate(attempts):
+        try:
+            return await message.answer(
+                text, entities=ents or None, parse_mode=None, **kwargs
+            )
+        except TelegramBadRequest as exc:
+            last_error = exc
+            log.warning(
+                "Telegram отклонил формат (попытка %s/%s): %s",
+                i + 1, len(attempts), exc
+            )
+    raise last_error
 
 
 def init_db():
@@ -96,6 +310,13 @@ def init_db():
             CREATE TABLE IF NOT EXISTS documents (
                 name TEXT PRIMARY KEY,
                 content TEXT NOT NULL
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS admin_states (
+                user_id INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL
             )
         """)
 
@@ -158,6 +379,61 @@ def save_document(name, content):
 
 def is_admin(user_id):
     return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+# Состояние добавления товара хранится в БД (/data), поэтому не теряется
+# при перезапуске или редеплое контейнера.
+
+def load_product_state(user_id):
+    state = product_add_states.get(user_id)
+
+    if state is not None:
+        return state
+
+    try:
+        with db() as con:
+            row = con.execute(
+                "SELECT payload FROM admin_states WHERE user_id = ?",
+                (user_id,)
+            ).fetchone()
+    except Exception:
+        log.exception("Не удалось прочитать admin_states")
+        return None
+
+    if not row:
+        return None
+
+    state = json.loads(row["payload"])
+    product_add_states[user_id] = state
+    return state
+
+
+def save_product_state(user_id, state):
+    product_add_states[user_id] = state
+
+    with db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO admin_states (user_id, payload) "
+            "VALUES (?, ?)",
+            (user_id, json.dumps(state, ensure_ascii=False))
+        )
+
+
+def clear_product_state(user_id):
+    product_add_states.pop(user_id, None)
+
+    try:
+        with db() as con:
+            con.execute(
+                "DELETE FROM admin_states WHERE user_id = ?", (user_id,)
+            )
+    except Exception:
+        log.exception("Не удалось очистить admin_states")
+
+
+def entity_summary(message):
+    entities = list(message.entities or []) + list(message.caption_entities or [])
+    return [e.type for e in entities]
 
 
 # =========================
@@ -272,6 +548,54 @@ class SubscriptionMiddleware(BaseMiddleware):
 
         return await handler(event, data)
 
+
+class AdminLogMiddleware(BaseMiddleware):
+    """Логирует каждое сообщение админа до фильтров и проверки состояния."""
+
+    async def __call__(self, handler, event, data):
+        message = event.message
+
+        if message is not None and message.from_user is not None \
+                and is_admin(message.from_user.id):
+            types = entity_summary(message)
+            log.info(
+                "ADMIN IN update=%s msg=%s content_type=%s "
+                "text_len=%s entities=%s types=%s "
+                "product_state=%s doc_state=%s",
+                event.update_id,
+                message.message_id,
+                message.content_type,
+                len(message.text or message.caption or ""),
+                len(types),
+                sorted(set(str(t) for t in types)),
+                (load_product_state(message.from_user.id) or {}).get("step"),
+                admin_document_states.get(message.from_user.id),
+            )
+
+        return await handler(event, data)
+
+
+dp.update.outer_middleware(AdminLogMiddleware())
+
+
+@dp.error()
+async def on_error(event):
+    log.error("Необработанное исключение: %r", event.exception,
+              exc_info=event.exception)
+
+    message = event.update.message
+
+    if message is not None and message.from_user is not None \
+            and is_admin(message.from_user.id):
+        try:
+            await message.answer(
+                "⚠️ Внутренняя ошибка бота. Введённые данные сохранены, "
+                "попробуй ещё раз."
+            )
+        except Exception:
+            log.exception("Не удалось уведомить админа об ошибке")
+
+    return True
 
 dp.message.middleware(SubscriptionMiddleware())
 dp.callback_query.middleware(SubscriptionMiddleware())
@@ -586,9 +910,9 @@ async def admin_add_product(callback: CallbackQuery):
 
     await callback.answer()
 
-    product_add_states[callback.from_user.id] = {
+    save_product_state(callback.from_user.id, {
         "step": "category"
-    }
+    })
 
     await callback.message.answer(
         "➕ Добавление товара\n\n"
@@ -599,15 +923,16 @@ async def admin_add_product(callback: CallbackQuery):
 
 async def process_product_add(message: Message):
     user_id = message.from_user.id
-    state = product_add_states.get(user_id)
+    state = load_product_state(user_id)
 
     if not state:
         return False
 
-    value = (message.text or "").strip()
+    raw_text = message.text or ""
+    value = raw_text.strip()
 
     if value == "/cancel":
-        product_add_states.pop(user_id, None)
+        clear_product_state(user_id)
         await message.answer("❌ Добавление товара отменено.")
         return True
 
@@ -620,6 +945,7 @@ async def process_product_add(message: Message):
     if step == "category":
         state["category"] = value
         state["step"] = "title"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 2/5.\n\n"
@@ -629,6 +955,7 @@ async def process_product_add(message: Message):
     elif step == "title":
         state["title"] = value
         state["step"] = "description"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 3/5.\n\n"
@@ -636,8 +963,16 @@ async def process_product_add(message: Message):
         )
 
     elif step == "description":
-        state["description"] = value
+        text, entities = strip_text(raw_text, message.entities)
+        error = validate_description(text, entities)
+        if error:
+            await message.answer(f"⚠️ {error}\nОтправь описание короче.")
+            return True
+
+        state["description"] = text
+        state["description_entities"] = entities_to_json(entities)
         state["step"] = "price"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 4/5.\n\n"
@@ -659,6 +994,7 @@ async def process_product_add(message: Message):
 
         state["price"] = price
         state["step"] = "stock"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 5/5.\n\n"
@@ -679,24 +1015,17 @@ async def process_product_add(message: Message):
             return True
 
         with db() as con:
-            con.execute("""
-                INSERT INTO products (
-                    category,
-                    title,
-                    description,
-                    price,
-                    stock
-                )
-                VALUES (?, ?, ?, ?, ?)
-            """, (
+            insert_product(
+                con,
                 state["category"],
                 state["title"],
                 state["description"],
+                entities_from_json(state.get("description_entities")),
                 state["price"],
                 stock
-            ))
+            )
 
-        product_add_states.pop(user_id, None)
+        clear_product_state(user_id)
 
         await message.answer(
             "✅ Товар успешно добавлен!\n\n"
@@ -756,8 +1085,8 @@ async def cancel_edit(message: Message):
         admin_document_states.pop(message.from_user.id, None)
         cancelled = True
 
-    if message.from_user.id in product_add_states:
-        product_add_states.pop(message.from_user.id, None)
+    if load_product_state(message.from_user.id):
+        clear_product_state(message.from_user.id)
         cancelled = True
 
     if cancelled:
@@ -773,6 +1102,26 @@ async def receive_text(message: Message):
     if not is_admin(user_id):
         return
 
+    try:
+        await handle_admin_text(message)
+    except Exception:
+        log.exception(
+            "Ошибка обработки текста админа (len=%s)",
+            len(message.text or "")
+        )
+        # Состояние остаётся в БД, ранее принятые поля не теряются.
+        try:
+            await message.answer(
+                "⚠️ Не удалось обработать сообщение. Введённые данные "
+                "сохранены, отправь это сообщение ещё раз или /cancel."
+            )
+        except Exception:
+            log.exception("Не удалось отправить сообщение об ошибке")
+
+
+async def handle_admin_text(message: Message):
+    user_id = message.from_user.id
+
     # Сначала проверяем, идёт ли добавление товара.
     if await process_product_add(message):
         return
@@ -781,6 +1130,12 @@ async def receive_text(message: Message):
     document_name = admin_document_states.get(user_id)
 
     if not document_name:
+        # Раньше здесь был молчаливый return.
+        await message.answer(
+            "ℹ️ Сейчас нет активного шага (после перезапуска бота "
+            "состояние документов сбрасывается). "
+            "Открой /admin и начни действие заново."
+        )
         return
 
     content = message.text.strip()
@@ -958,16 +1313,12 @@ async def product_card(callback: CallbackQuery):
         await callback.message.answer("Товар не найден.")
         return
 
-    text = (
-        f"📦 {product['title']}\n\n"
-        f"{product['description']}\n\n"
-        f"💰 Цена: {product['price']} ₽\n"
-        f"📊 Наличие: {product['stock']}\n"
-        f"🔥 Продано: {product['sold']}"
-    )
+    text, entities = build_card(product)
 
-    await callback.message.answer(
+    await answer_with_entities(
+        callback.message,
         text,
+        entities,
         reply_markup=product_menu(product_id)
     )
 
@@ -1145,7 +1496,8 @@ async def add_product(message: Message):
         await message.answer("⛔ Доступ запрещён.")
         return
 
-    parts = message.text.split("|")
+    full = message.text or ""
+    parts = full.split("|")
 
     if len(parts) != 5:
         await message.answer(
@@ -1157,9 +1509,16 @@ async def add_product(message: Message):
     try:
         category_name = parts[0].replace("/add", "").strip()
         title = parts[1].strip()
-        description = parts[2].strip()
         price = int(parts[3].strip())
         stock = int(parts[4].strip())
+
+        # описание вырезаем из исходного текста вместе с entities
+        d_start = _u16len(parts[0]) + 1 + _u16len(parts[1]) + 1
+        d_end = d_start + _u16len(parts[2])
+        desc_raw, desc_ents = cut_text(
+            full, message.entities, d_start, d_end
+        )
+        description, desc_ents = strip_text(desc_raw, desc_ents)
 
         if (
             not category_name
@@ -1174,23 +1533,15 @@ async def add_product(message: Message):
         await message.answer("Проверь данные товара.")
         return
 
+    error = validate_description(description, desc_ents)
+    if error:
+        await message.answer(f"⚠️ {error}")
+        return
+
     with db() as con:
-        con.execute("""
-            INSERT INTO products (
-                category,
-                title,
-                description,
-                price,
-                stock
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            category_name,
-            title,
-            description,
-            price,
-            stock
-        ))
+        insert_product(
+            con, category_name, title, description, desc_ents, price, stock
+        )
 
     await message.answer("✅ Товар добавлен в каталог!")
 
@@ -1292,7 +1643,22 @@ async def admin_orders_callback(callback: CallbackQuery):
 # ЗАПУСК
 # =========================
 
+def acquire_polling_lock():
+    try:
+        import fcntl
+        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+        f = open(str(Path(DB_PATH).parent / "polling.lock"), "w")
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        return None
+    except Exception:
+        log.exception("Блокировка polling недоступна, продолжаю без неё")
+        return object()
+
+
 async def main():
+    logging.basicConfig(level=logging.INFO)
     init_db()
 
     print("Gold Store запущен!")
@@ -1300,6 +1666,15 @@ async def main():
     print(f"ADMIN_ID задан: {ADMIN_ID != 0}")
     print(f"Канал для проверки: {CHANNEL_ID}")
     print(f"Чат для проверки: {CHAT_ID}")
+
+    # Только один polling на токен: файловая блокировка на томе + сброс webhook.
+    lock_file = acquire_polling_lock()
+    if lock_file is None:
+        log.error("Другой экземпляр бота уже держит блокировку, выхожу.")
+        return
+
+    await bot.delete_webhook(drop_pending_updates=False)
+    log.info("Polling запущен (pid=%s)", os.getpid())
 
     await dp.start_polling(bot)
 
