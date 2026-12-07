@@ -170,16 +170,29 @@ def compose(*pieces):
     return text, result
 
 
-def to_message_entities(entities):
+MAX_ENTITIES = 100
+
+
+def to_message_entities(entities, text=None):
+    """Восстанавливает entities; отбрасывает выходящие за текст."""
     out = []
+    limit = u16(text) if text is not None else None
 
     for e in entities or []:
         try:
+            if (
+                e["offset"] < 0
+                or e["length"] <= 0
+                or (limit is not None and e["offset"] + e["length"] > limit)
+            ):
+                log.warning("Пропущена entity вне текста: %s", e.get("type"))
+                continue
+
             out.append(MessageEntity.model_validate(e))
         except Exception:
             log.exception("Не удалось восстановить entity: %s", e.get("type"))
 
-    return out or None
+    return out[:MAX_ENTITIES] or None
 
 
 def parse_entities(raw):
@@ -834,7 +847,18 @@ async def admin_add_product(callback: CallbackQuery):
     )
 
 
+_state_locks = {}
+
+
 async def process_product_add(message: Message):
+    # Апдейты обрабатываются параллельно: сериализуем шаги одного админа.
+    lock = _state_locks.setdefault(message.from_user.id, asyncio.Lock())
+
+    async with lock:
+        return await _process_product_add(message)
+
+
+async def _process_product_add(message: Message):
     user_id = message.from_user.id
     state = get_state(user_id, PRODUCT)
 
@@ -1202,7 +1226,7 @@ async def product_card(callback: CallbackQuery):
 
     await callback.message.answer(
         text,
-        entities=to_message_entities(ents),
+        entities=to_message_entities(ents, text),
         reply_markup=product_menu(product_id)
     )
 
