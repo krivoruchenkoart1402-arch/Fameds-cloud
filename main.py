@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import os
 import sqlite3
 from datetime import datetime
@@ -6,7 +8,10 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramConflictError
 from aiogram.types import (
+    ErrorEvent,
+    MessageEntity,
     Message,
     CallbackQuery,
     InlineKeyboardButton,
@@ -40,11 +45,153 @@ except ValueError:
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в переменных Railway")
 
+
+
+class RedactSecretsFilter(logging.Filter):
+    """Убирает BOT_TOKEN из любых логов, включая traceback."""
+
+    def filter(self, record):
+        try:
+            text = record.getMessage()
+        except Exception:
+            return True
+
+        if TOKEN and TOKEN in text:
+            record.msg = text.replace(TOKEN, "***")
+            record.args = ()
+
+        if record.exc_info and TOKEN:
+            import traceback
+
+            tb = "".join(traceback.format_exception(*record.exc_info))
+            record.exc_text = tb.replace(TOKEN, "***")
+
+        return True
+
+
+def setup_logging():
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    ))
+    handler.addFilter(RedactSecretsFilter())
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.INFO)
+
+
+setup_logging()
+log = logging.getLogger("goldstore")
+
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
-admin_document_states = {}
-product_add_states = {}
+PRODUCT = "product"
+DOCUMENT = "document"
+PRODUCT_STEPS = ("category", "title", "description", "price", "stock")
+STEP_PROMPTS = {
+    "category": "Шаг 1/5. Отправь категорию товара.",
+    "title": "Шаг 2/5.\n\nОтправь название товара:",
+    "description": "Шаг 3/5.\n\nОтправь описание товара:",
+    "price": "Шаг 4/5.\n\nОтправь цену товара в рублях:",
+    "stock": "Шаг 5/5.\n\nОтправь количество товара:",
+}
+RESTART_HINT = "Начни заново: /admin → «➕ Добавить товар»."
+
+
+# =========================
+# ENTITIES (Telegram Premium Emoji и форматирование)
+# Offset/length в Telegram считаются в UTF-16 code units.
+# =========================
+
+def u16(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def entities_to_list(entities):
+    return [
+        e.model_dump(mode="json", exclude_none=True)
+        for e in (entities or [])
+    ]
+
+
+def entity_types(entities):
+    return [e.type for e in (entities or [])]
+
+
+def slice_with_entities(text, entities, start, end):
+    """Срез текста по UTF-16 индексам вместе с entities (list of dict)."""
+    raw = text.encode("utf-16-le")
+    part = raw[start * 2:end * 2].decode("utf-16-le", errors="ignore")
+    result = []
+
+    for e in entities or []:
+        e_start = e["offset"]
+        e_end = e_start + e["length"]
+        new_start = max(e_start, start)
+        new_end = min(e_end, end)
+
+        if new_end > new_start:
+            item = dict(e)
+            item["offset"] = new_start - start
+            item["length"] = new_end - new_start
+            result.append(item)
+
+    return part, result
+
+
+def strip_with_entities(text, entities):
+    total = u16(text)
+    lead = total - u16(text.lstrip())
+    trail = total - u16(text.rstrip())
+    return slice_with_entities(text, entities, lead, max(lead, total - trail))
+
+
+def compose(*pieces):
+    """Склеивает строки и (текст, entities) в один текст с общими offset."""
+    text = ""
+    result = []
+
+    for piece in pieces:
+        if isinstance(piece, str):
+            text += piece
+            continue
+
+        part, ents = piece
+        base = u16(text)
+
+        for e in ents or []:
+            item = dict(e)
+            item["offset"] = e["offset"] + base
+            result.append(item)
+
+        text += part
+
+    return text, result
+
+
+def to_message_entities(entities):
+    out = []
+
+    for e in entities or []:
+        try:
+            out.append(MessageEntity.model_validate(e))
+        except Exception:
+            log.exception("Не удалось восстановить entity: %s", e.get("type"))
+
+    return out or None
+
+
+def parse_entities(raw):
+    if not raw:
+        return []
+
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except (ValueError, TypeError):
+        log.exception("Повреждены сохранённые entities")
+        return []
 
 
 # =========================
@@ -64,6 +211,23 @@ def migrate_db(con):
         con.execute(
             "ALTER TABLE products ADD COLUMN sold INTEGER NOT NULL DEFAULT 0"
         )
+    if "title_entities" not in columns:
+        con.execute("ALTER TABLE products ADD COLUMN title_entities TEXT")
+    if "description_entities" not in columns:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN description_entities TEXT"
+        )
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS admin_states (
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            step TEXT NOT NULL,
+            data TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, kind)
+        )
+    """)
 
 
 def init_db():
@@ -153,6 +317,83 @@ def save_document(name, content):
 
 
 # =========================
+# СОСТОЯНИЯ АДМИНА (SQLite, переживают рестарт)
+# =========================
+
+def set_state(user_id, kind, step, data=None):
+    with db() as con:
+        con.execute("""
+            INSERT INTO admin_states (user_id, kind, step, data, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, kind) DO UPDATE SET
+                step = excluded.step,
+                data = excluded.data,
+                updated_at = excluded.updated_at
+        """, (
+            user_id, kind, step,
+            json.dumps(data or {}, ensure_ascii=False),
+            datetime.utcnow().isoformat()
+        ))
+
+
+def get_state(user_id, kind):
+    """Возвращает {"step", "data"}, None, либо {"broken": True}."""
+    with db() as con:
+        row = con.execute(
+            "SELECT step, data FROM admin_states "
+            "WHERE user_id = ? AND kind = ?",
+            (user_id, kind)
+        ).fetchone()
+
+    if not row:
+        return None
+
+    try:
+        data = json.loads(row["data"])
+
+        if not isinstance(data, dict):
+            raise ValueError
+    except (ValueError, TypeError):
+        log.error("Повреждено состояние user=%s kind=%s", user_id, kind)
+        return {"broken": True}
+
+    return {"step": row["step"], "data": data}
+
+
+def clear_state(user_id, kind=None):
+    with db() as con:
+        if kind:
+            cur = con.execute(
+                "DELETE FROM admin_states WHERE user_id = ? AND kind = ?",
+                (user_id, kind)
+            )
+        else:
+            cur = con.execute(
+                "DELETE FROM admin_states WHERE user_id = ?", (user_id,)
+            )
+
+    return cur.rowcount > 0
+
+
+def insert_product(category, title, description, price, stock,
+                   title_entities=None, description_entities=None):
+    with db() as con:
+        con.execute("""
+            INSERT INTO products (
+                category, title, description, price, stock,
+                title_entities, description_entities
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            category, title, description, price, stock,
+            json.dumps(title_entities, ensure_ascii=False)
+            if title_entities else None,
+            json.dumps(description_entities, ensure_ascii=False)
+            if description_entities else None,
+        ))
+
+
+# =========================
 # ПРОВЕРКА АДМИНА
 # =========================
 
@@ -214,9 +455,7 @@ async def check_user_subscription(user_id):
             return False
 
         except Exception as error:
-            print(
-                f"Ошибка проверки подписки {chat_id}: {error}"
-            )
+            log.exception("Ошибка проверки подписки %s", chat_id)
             return False
 
     return True
@@ -586,9 +825,7 @@ async def admin_add_product(callback: CallbackQuery):
 
     await callback.answer()
 
-    product_add_states[callback.from_user.id] = {
-        "step": "category"
-    }
+    set_state(callback.from_user.id, PRODUCT, "category", {})
 
     await callback.message.answer(
         "➕ Добавление товара\n\n"
@@ -599,15 +836,26 @@ async def admin_add_product(callback: CallbackQuery):
 
 async def process_product_add(message: Message):
     user_id = message.from_user.id
-    state = product_add_states.get(user_id)
+    state = get_state(user_id, PRODUCT)
 
     if not state:
         return False
 
-    value = (message.text or "").strip()
+    if state.get("broken") or state["step"] not in PRODUCT_STEPS:
+        clear_state(user_id, PRODUCT)
+        await message.answer(
+            "⚠️ Не удалось восстановить добавление товара.\n" + RESTART_HINT
+        )
+        return True
+
+    step = state["step"]
+    data = state["data"]
+    value, ents = strip_with_entities(
+        message.text or "", entities_to_list(message.entities)
+    )
 
     if value == "/cancel":
-        product_add_states.pop(user_id, None)
+        clear_state(user_id, PRODUCT)
         await message.answer("❌ Добавление товара отменено.")
         return True
 
@@ -615,34 +863,22 @@ async def process_product_add(message: Message):
         await message.answer("⚠️ Отправь текст.")
         return True
 
-    step = state["step"]
-
     if step == "category":
-        state["category"] = value
-        state["step"] = "title"
-
-        await message.answer(
-            "Шаг 2/5.\n\n"
-            "Отправь название товара:"
-        )
+        data["category"] = value
+        set_state(user_id, PRODUCT, "title", data)
+        await message.answer(STEP_PROMPTS["title"])
 
     elif step == "title":
-        state["title"] = value
-        state["step"] = "description"
-
-        await message.answer(
-            "Шаг 3/5.\n\n"
-            "Отправь описание товара:"
-        )
+        data["title"] = value
+        data["title_entities"] = ents
+        set_state(user_id, PRODUCT, "description", data)
+        await message.answer(STEP_PROMPTS["description"])
 
     elif step == "description":
-        state["description"] = value
-        state["step"] = "price"
-
-        await message.answer(
-            "Шаг 4/5.\n\n"
-            "Отправь цену товара в рублях:"
-        )
+        data["description"] = value
+        data["description_entities"] = ents
+        set_state(user_id, PRODUCT, "price", data)
+        await message.answer(STEP_PROMPTS["price"])
 
     elif step == "price":
         try:
@@ -657,13 +893,9 @@ async def process_product_add(message: Message):
             )
             return True
 
-        state["price"] = price
-        state["step"] = "stock"
-
-        await message.answer(
-            "Шаг 5/5.\n\n"
-            "Отправь количество товара:"
-        )
+        data["price"] = price
+        set_state(user_id, PRODUCT, "stock", data)
+        await message.answer(STEP_PROMPTS["stock"])
 
     elif step == "stock":
         try:
@@ -678,31 +910,28 @@ async def process_product_add(message: Message):
             )
             return True
 
-        with db() as con:
-            con.execute("""
-                INSERT INTO products (
-                    category,
-                    title,
-                    description,
-                    price,
-                    stock
-                )
-                VALUES (?, ?, ?, ?, ?)
-            """, (
-                state["category"],
-                state["title"],
-                state["description"],
-                state["price"],
-                stock
-            ))
+        try:
+            insert_product(
+                data["category"], data["title"], data["description"],
+                data["price"], stock,
+                data.get("title_entities"),
+                data.get("description_entities"),
+            )
+        except KeyError:
+            log.exception("В состоянии не хватает полей")
+            clear_state(user_id, PRODUCT)
+            await message.answer(
+                "⚠️ Часть данных товара потеряна.\n" + RESTART_HINT
+            )
+            return True
 
-        product_add_states.pop(user_id, None)
+        clear_state(user_id, PRODUCT)
 
         await message.answer(
             "✅ Товар успешно добавлен!\n\n"
-            f"📦 Название: {state['title']}\n"
-            f"📂 Категория: {state['category']}\n"
-            f"💰 Цена: {state['price']} ₽\n"
+            f"📦 Название: {data['title']}\n"
+            f"📂 Категория: {data['category']}\n"
+            f"💰 Цена: {data['price']} ₽\n"
             f"📊 Количество: {stock}"
         )
 
@@ -730,7 +959,7 @@ async def admin_edit_document(callback: CallbackQuery):
     if document_name not in ("privacy", "rules"):
         return
 
-    admin_document_states[callback.from_user.id] = document_name
+    set_state(callback.from_user.id, DOCUMENT, document_name, {})
 
     title = (
         "политику конфиденциальности"
@@ -750,15 +979,7 @@ async def cancel_edit(message: Message):
     if not is_admin(message.from_user.id):
         return
 
-    cancelled = False
-
-    if message.from_user.id in admin_document_states:
-        admin_document_states.pop(message.from_user.id, None)
-        cancelled = True
-
-    if message.from_user.id in product_add_states:
-        product_add_states.pop(message.from_user.id, None)
-        cancelled = True
+    cancelled = clear_state(message.from_user.id)
 
     if cancelled:
         await message.answer("❌ Действие отменено.")
@@ -778,9 +999,19 @@ async def receive_text(message: Message):
         return
 
     # Затем проверяем редактирование документов.
-    document_name = admin_document_states.get(user_id)
+    doc_state = get_state(user_id, DOCUMENT)
 
-    if not document_name:
+    if not doc_state:
+        return
+
+    document_name = doc_state.get("step")
+
+    if document_name not in ("privacy", "rules"):
+        clear_state(user_id, DOCUMENT)
+        await message.answer(
+            "⚠️ Не удалось восстановить редактирование документа. "
+            "Начни заново из /admin."
+        )
         return
 
     content = message.text.strip()
@@ -798,7 +1029,7 @@ async def receive_text(message: Message):
         return
 
     save_document(document_name, content)
-    admin_document_states.pop(user_id, None)
+    clear_state(user_id, DOCUMENT)
 
     await message.answer(
         "✅ Документ успешно сохранён!\n\n"
@@ -958,16 +1189,20 @@ async def product_card(callback: CallbackQuery):
         await callback.message.answer("Товар не найден.")
         return
 
-    text = (
-        f"📦 {product['title']}\n\n"
-        f"{product['description']}\n\n"
-        f"💰 Цена: {product['price']} ₽\n"
+    text, ents = compose(
+        "📦 ",
+        (product["title"], parse_entities(product["title_entities"])),
+        "\n\n",
+        (product["description"],
+         parse_entities(product["description_entities"])),
+        f"\n\n💰 Цена: {product['price']} ₽\n"
         f"📊 Наличие: {product['stock']}\n"
         f"🔥 Продано: {product['sold']}"
     )
 
     await callback.message.answer(
         text,
+        entities=to_message_entities(ents),
         reply_markup=product_menu(product_id)
     )
 
@@ -1051,7 +1286,7 @@ async def buy_product(callback: CallbackQuery):
                 ]])
             )
         except Exception as error:
-            print(f"Не удалось отправить уведомление админу: {error}")
+            log.exception("Не удалось отправить уведомление админу")
 
 
 # =========================
@@ -1145,7 +1380,9 @@ async def add_product(message: Message):
         await message.answer("⛔ Доступ запрещён.")
         return
 
-    parts = message.text.split("|")
+    full = message.text or ""
+    all_ents = entities_to_list(message.entities)
+    parts = full.split("|")
 
     if len(parts) != 5:
         await message.answer(
@@ -1154,10 +1391,22 @@ async def add_product(message: Message):
         )
         return
 
+    # Границы частей в UTF-16 для переноса entities.
+    bounds = []
+    pos = 0
+
+    for part in parts:
+        bounds.append((u16(full[:pos]), u16(full[:pos + len(part)])))
+        pos += len(part) + 1
+
     try:
         category_name = parts[0].replace("/add", "").strip()
-        title = parts[1].strip()
-        description = parts[2].strip()
+        title, title_ents = strip_with_entities(
+            *slice_with_entities(full, all_ents, *bounds[1])
+        )
+        description, desc_ents = strip_with_entities(
+            *slice_with_entities(full, all_ents, *bounds[2])
+        )
         price = int(parts[3].strip())
         stock = int(parts[4].strip())
 
@@ -1174,23 +1423,10 @@ async def add_product(message: Message):
         await message.answer("Проверь данные товара.")
         return
 
-    with db() as con:
-        con.execute("""
-            INSERT INTO products (
-                category,
-                title,
-                description,
-                price,
-                stock
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            category_name,
-            title,
-            description,
-            price,
-            stock
-        ))
+    insert_product(
+        category_name, title, description, price, stock,
+        title_ents, desc_ents
+    )
 
     await message.answer("✅ Товар добавлен в каталог!")
 
@@ -1289,19 +1525,142 @@ async def admin_orders_callback(callback: CallbackQuery):
 
 
 # =========================
+# ДИАГНОСТИКА
+# =========================
+
+class LogIncomingMiddleware(BaseMiddleware):
+    """Логирует метаданные входящих сообщений. Сам текст не пишем."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message):
+            ents = event.entities or []
+            custom = sum(1 for e in ents if e.type == "custom_emoji")
+            log.info(
+                "incoming message user=%s chat=%s text_len=%s "
+                "entities=%s custom_emoji=%s content_type=%s",
+                event.from_user.id if event.from_user else None,
+                event.chat.id,
+                len(event.text or event.caption or ""),
+                entity_types(ents),
+                custom,
+                event.content_type,
+            )
+        elif isinstance(event, CallbackQuery):
+            log.info(
+                "incoming callback user=%s data=%s",
+                event.from_user.id, event.data
+            )
+
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(LogIncomingMiddleware())
+dp.callback_query.outer_middleware(LogIncomingMiddleware())
+
+
+@dp.errors()
+async def on_error(event: ErrorEvent):
+    log.error(
+        "Необработанная ошибка в хендлере",
+        exc_info=event.exception
+    )
+    update = event.update
+    message = update.message or (
+        update.callback_query.message if update.callback_query else None
+    )
+
+    if message:
+        try:
+            await message.answer("⚠️ Произошла ошибка. Попробуй ещё раз.")
+        except Exception:
+            log.exception("Не удалось отправить сообщение об ошибке")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, ~F.text)
+async def admin_non_text_during_state(message: Message):
+    if ADMIN_ID and get_state(message.from_user.id, PRODUCT):
+        await message.answer(
+            "⚠️ Сейчас нужен текст. Для отмены отправь /cancel"
+        )
+
+
+# =========================
+# ОДИН ЭКЗЕМПЛЯР POLLING
+# =========================
+
+_lock_file = None
+
+
+def acquire_single_instance_lock():
+    """Не даёт запустить второй процесс бота в том же контейнере/томе."""
+    global _lock_file
+    import fcntl
+
+    lock_path = Path(DB_PATH).parent / "bot.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _lock_file = open(lock_path, "w")
+
+    try:
+        fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log.error("Уже запущен другой экземпляр бота (%s). Выход.", lock_path)
+        raise SystemExit(1)
+
+
+async def notify_pending_states():
+    """После рестарта сообщаем админу, что добавление товара сохранено."""
+    if not ADMIN_ID:
+        return
+
+    state = get_state(ADMIN_ID, PRODUCT)
+
+    if not state:
+        return
+
+    try:
+        if state.get("broken") or state["step"] not in PRODUCT_STEPS:
+            clear_state(ADMIN_ID, PRODUCT)
+            text = (
+                "⚠️ Бот перезапущен, добавление товара восстановить "
+                "не удалось.\n" + RESTART_HINT
+            )
+        else:
+            text = (
+                "🔄 Бот перезапущен. Добавление товара сохранено, "
+                "продолжаем.\n\n" + STEP_PROMPTS[state["step"]] +
+                "\n\nДля отмены отправь /cancel"
+            )
+
+        await bot.send_message(ADMIN_ID, text)
+    except Exception:
+        log.exception("Не удалось уведомить админа о восстановлении")
+
+
+# =========================
 # ЗАПУСК
 # =========================
 
 async def main():
+    acquire_single_instance_lock()
     init_db()
 
-    print("Gold Store запущен!")
-    print(f"Баннер найден: {BANNER_PATH.is_file()}")
-    print(f"ADMIN_ID задан: {ADMIN_ID != 0}")
-    print(f"Канал для проверки: {CHANNEL_ID}")
-    print(f"Чат для проверки: {CHAT_ID}")
+    log.info("Gold Store запущен!")
+    log.info("DB_PATH=%s", DB_PATH)
+    log.info("Баннер найден: %s", BANNER_PATH.is_file())
+    log.info("ADMIN_ID задан: %s", ADMIN_ID != 0)
+    log.info("Канал для проверки: %s", CHANNEL_ID)
+    log.info("Чат для проверки: %s", CHAT_ID)
 
-    await dp.start_polling(bot)
+    await notify_pending_states()
+
+    try:
+        await dp.start_polling(bot)
+    except TelegramConflictError:
+        log.exception(
+            "Конфликт polling: тот же BOT_TOKEN используется "
+            "другим экземпляром бота"
+        )
+        raise
 
 
 if __name__ == "__main__":
