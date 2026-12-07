@@ -1200,7 +1200,20 @@ async def _process_product_add(message: Message):
                  step, source, len(value))
 
     if step == "category":
-        data["category"] = value
+        # Если такая категория уже есть (без учёта эмодзи и регистра),
+        # используем её точное название, а не создаём дубль.
+        with db() as con:
+            existing = [
+                r["category"] for r in con.execute(
+                    "SELECT DISTINCT category FROM products"
+                )
+            ]
+        key = category_key(value)
+        data["category"] = next(
+            (c for c in existing if c == value), None
+        ) or next(
+            (c for c in existing if key and category_key(c) == key), value
+        )
         set_state(user_id, PRODUCT, "title", data)
         await message.answer(STEP_PROMPTS["title"])
 
