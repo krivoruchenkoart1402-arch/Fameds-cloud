@@ -1,3 +1,4 @@
+
 import asyncio
 import os
 import sqlite3
@@ -36,6 +37,9 @@ if not TOKEN:
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
+# Состояние редактирования документов
+admin_document_states = {}
+
 
 # =========================
 # БАЗА ДАННЫХ
@@ -73,9 +77,132 @@ def init_db():
             )
         """)
 
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS documents (
+                name TEXT PRIMARY KEY,
+                content TEXT NOT NULL
+            )
+        """)
+
+        default_documents = {
+            "privacy": (
+                "🛡 Политика конфиденциальности Gold Store\n\n"
+                "Бот обрабатывает Telegram ID, имя пользователя, "
+                "информацию о заказах и обращения в поддержку.\n\n"
+                "Данные используются для работы магазина, обработки "
+                "заявок и связи с покупателями.\n\n"
+                "Не отправляйте боту пароли, коды подтверждения "
+                "и полные данные банковских карт.\n\n"
+                "По вопросам обработки данных обращайтесь в поддержку."
+            ),
+            "rules": (
+                "📚 Пользовательское соглашение Gold Store\n\n"
+                "Gold Store предоставляет каталог товаров "
+                "и возможность оформления заявок.\n\n"
+                "Отправка заявки не означает автоматическую оплату "
+                "или подтверждение заказа.\n\n"
+                "Стоимость, наличие и способ получения товара "
+                "согласовываются с покупателем.\n\n"
+                "Вопросы по заказам и возвратам рассматриваются "
+                "службой поддержки с учётом применимого законодательства."
+            )
+        }
+
+        for name, content in default_documents.items():
+            con.execute("""
+                INSERT OR IGNORE INTO documents (name, content)
+                VALUES (?, ?)
+            """, (name, content))
+
+
+def get_document(name):
+    with db() as con:
+        row = con.execute(
+            "SELECT content FROM documents WHERE name = ?",
+            (name,)
+        ).fetchone()
+
+    return row["content"] if row else "Документ пока не заполнен."
+
+
+def save_document(name, content):
+    with db() as con:
+        con.execute("""
+            INSERT INTO documents (name, content)
+            VALUES (?, ?)
+            ON CONFLICT(name)
+            DO UPDATE SET content = excluded.content
+        """, (name, content))
+
 
 # =========================
-# КЛАВИАТУРЫ
+# ПРОВЕРКА АДМИНА
+# =========================
+
+def is_admin(user_id):
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+def admin_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="🛡 Изменить политику",
+                callback_data="admin_edit:privacy"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📚 Изменить соглашение",
+                callback_data="admin_edit:rules"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="👁 Просмотреть документы",
+                callback_data="admin_documents"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📦 Последние заявки",
+                callback_data="admin_orders"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Главное меню",
+                callback_data="home"
+            )
+        ]
+    ])
+
+
+def document_admin_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="🛡 Политика",
+                callback_data="admin_view:privacy"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📚 Соглашение",
+                callback_data="admin_view:rules"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ В админ-панель",
+                callback_data="admin_back"
+            )
+        ]
+    ])
+
+
+# =========================
+# КЛАВИАТУРЫ МАГАЗИНА
 # =========================
 
 def main_menu():
@@ -83,39 +210,33 @@ def main_menu():
         [
             InlineKeyboardButton(
                 text="🛒 Магазин",
-                callback_data="shop",
-                style="success"
+                callback_data="shop"
             ),
             InlineKeyboardButton(
                 text="➕ Пополнить баланс",
-                callback_data="balance",
-                style="success"
+                callback_data="balance"
             )
         ],
         [
             InlineKeyboardButton(
                 text="💼 Профиль",
-                callback_data="profile",
-                style="primary"
+                callback_data="profile"
             ),
             InlineKeyboardButton(
                 text="ℹ️ Помощь",
-                callback_data="help",
-                style="primary"
+                callback_data="help"
             )
         ],
         [
             InlineKeyboardButton(
                 text="🛡 Политика конфиденциальности",
-                callback_data="privacy",
-                style="primary"
+                callback_data="privacy"
             )
         ],
         [
             InlineKeyboardButton(
                 text="📚 Пользовательское соглашение",
-                callback_data="rules",
-                style="primary"
+                callback_data="rules"
             )
         ]
     ])
@@ -173,8 +294,7 @@ def product_menu(product_id):
         [
             InlineKeyboardButton(
                 text="🛒 Оформить заявку",
-                callback_data=f"buy:{product_id}",
-                style="success"
+                callback_data=f"buy:{product_id}"
             )
         ],
         [
@@ -187,7 +307,7 @@ def product_menu(product_id):
 
 
 # =========================
-# ОТПРАВКА ГЛАВНОГО ЭКРАНА
+# ГЛАВНЫЙ ЭКРАН
 # =========================
 
 async def send_home(message: Message):
@@ -212,7 +332,7 @@ async def send_home(message: Message):
 
 
 # =========================
-# СТАРТ
+# СТАРТ И АДМИН
 # =========================
 
 @dp.message(CommandStart())
@@ -222,7 +342,149 @@ async def start(message: Message):
 
 @dp.message(Command("myid"))
 async def myid(message: Message):
-    await message.answer(f"Твой Telegram ID: {message.from_user.id}")
+    await message.answer(
+        f"Твой Telegram ID: {message.from_user.id}"
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_command(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Доступ запрещён.")
+        return
+
+    await message.answer(
+        "⚙️ Админ-панель Gold Store\n\n"
+        "Выбери нужное действие:",
+        reply_markup=admin_menu()
+    )
+
+
+@dp.callback_query(F.data == "admin_back")
+async def admin_back(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+    await callback.message.answer(
+        "⚙️ Админ-панель Gold Store",
+        reply_markup=admin_menu()
+    )
+
+
+# =========================
+# РЕДАКТИРОВАНИЕ ДОКУМЕНТОВ
+# =========================
+
+@dp.callback_query(F.data.startswith("admin_edit:"))
+async def admin_edit_document(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    document_name = callback.data.split(":", 1)[1]
+
+    if document_name not in ("privacy", "rules"):
+        return
+
+    admin_document_states[callback.from_user.id] = document_name
+
+    title = (
+        "политику конфиденциальности"
+        if document_name == "privacy"
+        else "пользовательское соглашение"
+    )
+
+    await callback.message.answer(
+        f"✏️ Редактирование: {title}\n\n"
+        "Отправь следующим сообщением новый полный текст документа.\n\n"
+        "Для отмены отправь /cancel"
+    )
+
+
+@dp.message(Command("cancel"))
+async def cancel_document_edit(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    if message.from_user.id in admin_document_states:
+        admin_document_states.pop(message.from_user.id, None)
+        await message.answer("❌ Редактирование отменено.")
+    else:
+        await message.answer("Сейчас ничего не редактируется.")
+
+
+@dp.message(F.text)
+async def receive_document_text(message: Message):
+    user_id = message.from_user.id
+
+    if not is_admin(user_id):
+        return
+
+    document_name = admin_document_states.get(user_id)
+
+    if not document_name:
+        return
+
+    content = message.text.strip()
+
+    if len(content) < 20:
+        await message.answer(
+            "⚠️ Текст слишком короткий. Отправь полный документ."
+        )
+        return
+
+    if len(content) > 15000:
+        await message.answer(
+            "⚠️ Документ слишком большой. Максимум 15000 символов."
+        )
+        return
+
+    save_document(document_name, content)
+    admin_document_states.pop(user_id, None)
+
+    await message.answer(
+        "✅ Документ успешно сохранён!\n\n"
+        "Теперь покупатели увидят обновлённую версию "
+        "при нажатии соответствующей кнопки."
+    )
+
+
+@dp.callback_query(F.data == "admin_documents")
+async def admin_documents(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+    await callback.message.answer(
+        "👁 Выбери документ для просмотра:",
+        reply_markup=document_admin_menu()
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_view:"))
+async def admin_view_document(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    document_name = callback.data.split(":", 1)[1]
+
+    if document_name not in ("privacy", "rules"):
+        return
+
+    text = get_document(document_name)
+
+    await callback.message.answer(
+        text[:4000],
+        reply_markup=document_admin_menu()
+    )
 
 
 # =========================
@@ -473,10 +735,7 @@ async def privacy(callback: CallbackQuery):
     await callback.answer()
 
     await callback.message.answer(
-        "🛡 Политика конфиденциальности\n\n"
-        "Бот использует Telegram ID и имя пользователя "
-        "для обработки заявок и связи с покупателями.\n\n"
-        "Не отправляй боту пароли и другие секретные данные.",
+        get_document("privacy"),
         reply_markup=back_menu()
     )
 
@@ -486,10 +745,7 @@ async def rules(callback: CallbackQuery):
     await callback.answer()
 
     await callback.message.answer(
-        "📚 Пользовательское соглашение\n\n"
-        "Оформление заявки не означает автоматическую оплату "
-        "или подтверждение заказа.\n\n"
-        "Условия покупки необходимо согласовать с продавцом.",
+        get_document("rules"),
         reply_markup=back_menu()
     )
 
@@ -500,7 +756,7 @@ async def rules(callback: CallbackQuery):
 
 @dp.message(Command("add"))
 async def add_product(message: Message):
-    if message.from_user.id != ADMIN_ID or ADMIN_ID == 0:
+    if not is_admin(message.from_user.id):
         await message.answer("⛔ Доступ запрещён.")
         return
 
@@ -544,7 +800,7 @@ async def add_product(message: Message):
 
 @dp.message(Command("orders"))
 async def orders_command(message: Message):
-    if message.from_user.id != ADMIN_ID or ADMIN_ID == 0:
+    if not is_admin(message.from_user.id):
         await message.answer("⛔ Доступ запрещён.")
         return
 
@@ -575,13 +831,53 @@ async def orders_command(message: Message):
 
 
 # =========================
+# АДМИН: ЗАЯВКИ ИЗ ПАНЕЛИ
+# =========================
+
+@dp.callback_query(F.data == "admin_orders")
+async def admin_orders_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    with db() as con:
+        orders = con.execute("""
+            SELECT orders.*, products.title
+            FROM orders
+            LEFT JOIN products ON products.id = orders.product_id
+            ORDER BY orders.id DESC
+            LIMIT 20
+        """).fetchall()
+
+    if not orders:
+        await callback.message.answer("Заявок пока нет.")
+        return
+
+    text = "📋 Последние заявки:\n\n"
+
+    for order in orders:
+        text += (
+            f"№{order['id']} — {order['title'] or 'Товар удалён'}\n"
+            f"Покупатель: {order['user_id']}\n"
+            f"Сумма: {order['total']} ₽\n"
+            f"Статус: {order['status']}\n\n"
+        )
+
+    await callback.message.answer(text)
+
+
+# =========================
 # ЗАПУСК
 # =========================
 
 async def main():
     init_db()
+
     print("Gold Store запущен!")
     print(f"Баннер найден: {BANNER_PATH.is_file()}")
+    print(f"ADMIN_ID задан: {ADMIN_ID != 0}")
 
     await dp.start_polling(bot)
 
