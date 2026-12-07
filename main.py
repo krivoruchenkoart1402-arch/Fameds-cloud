@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
@@ -832,6 +832,13 @@ def admin_menu():
         ],
         [
             InlineKeyboardButton(
+                text="👥 Сколько людей в боте",
+                callback_data="admin_users",
+                style="primary"
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 text="📥 Пополнить товар",
                 callback_data="admin_restock",
                 style="success"
@@ -1557,6 +1564,48 @@ dp.message.outer_middleware(RegisterUserMiddleware())
 dp.callback_query.outer_middleware(RegisterUserMiddleware())
 
 _background_tasks = set()
+
+
+@dp.callback_query(F.data == "admin_users")
+async def admin_users(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    now = datetime.utcnow()
+    day = (now - timedelta(days=1)).isoformat()
+    week = (now - timedelta(days=7)).isoformat()
+
+    with db() as con:
+        total = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        today = con.execute(
+            "SELECT COUNT(*) FROM users WHERE created_at >= ?", (day,)
+        ).fetchone()[0]
+        weekly = con.execute(
+            "SELECT COUNT(*) FROM users WHERE created_at >= ?", (week,)
+        ).fetchone()[0]
+        buyers = con.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM orders"
+        ).fetchone()[0]
+
+    await callback.message.answer(
+        "👥 Пользователи бота\n\n"
+        f"Всего: {total}\n"
+        f"За 24 часа: {today}\n"
+        f"За 7 дней: {weekly}\n"
+        f"Оформляли заказ: {buyers}\n\n"
+        "Считаются все, кто писал боту или нажимал кнопки "
+        "(включая /start) с момента добавления статистики; "
+        "ранее — только те, кто делал заказы.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Админ-панель", callback_data="admin_back",
+                style="primary"
+            )
+        ]])
+    )
 
 
 @dp.callback_query(F.data == "admin_restock")
