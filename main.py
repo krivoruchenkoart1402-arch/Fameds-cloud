@@ -2,6 +2,7 @@ import asyncio
 import aiohttp
 import json
 import logging
+import math
 import os
 import sqlite3
 from datetime import datetime, timedelta
@@ -459,6 +460,20 @@ def migrate_db(con):
             amount INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
             created_at TEXT NOT NULL
+        )
+    """)
+
+    tcols = [r["name"] for r in con.execute("PRAGMA table_info(topups)")]
+    if "kind" not in tcols:
+        con.execute(
+            "ALTER TABLE topups ADD COLUMN kind TEXT NOT NULL DEFAULT 'topup'"
+        )
+        con.execute("ALTER TABLE topups ADD COLUMN product_id INTEGER")
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS button_icons (
+            name TEXT PRIMARY KEY,
+            icon_custom_emoji_id TEXT NOT NULL
         )
     """)
 
@@ -1034,7 +1049,7 @@ def product_menu(product_id):
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text="🛒 Оформить заявку",
+                text="🛒 Купить",
                 callback_data=f"buy:{product_id}",
                 style="success"
             )
@@ -2421,26 +2436,182 @@ async def buy_with_balance(callback, product):
         reply_markup=back_menu()
     )
 
-    if ADMIN_ID:
-        try:
-            await bot.send_message(
-                ADMIN_ID,
-                f"🛒 Оплаченный заказ №{order_id} (с баланса)\n\n"
-                f"Товар: {product['title']}\n"
-                f"Сумма: {price} ₽\n"
-                f"Покупатель: {user.full_name}\n"
-                f"ID: {user.id}\n"
-                f"Username: @{user.username or 'не указан'}",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text=f"✅ Подтвердить №{order_id}",
-                        callback_data=f"confirm_order:{order_id}",
-                        style="success"
-                    )
-                ]])
-            )
-        except Exception:
-            log.exception("Не удалось отправить уведомление админу")
+    await notify_admin_paid_order(
+        order_id, product["title"], price, user.id, "с баланса"
+    )
+
+
+BUTTON_ICON_KEYS = {
+    "balance": "pay_balance", "баланс": "pay_balance",
+    "с баланса": "pay_balance", "pay_balance": "pay_balance",
+    "rub": "pay_rub", "руб": "pay_rub", "рубли": "pay_rub",
+    "в рублях": "pay_rub", "pay_rub": "pay_rub",
+}
+
+
+def get_button_icons():
+    with db() as con:
+        return {
+            r["name"]: r["icon_custom_emoji_id"]
+            for r in con.execute("SELECT * FROM button_icons")
+        }
+
+
+def pay_choice_menu(product, use_icons=True):
+    icons = get_button_icons() if use_icons else {}
+    rub = with_commission(product["price"])
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="Оплатить с баланса",
+        callback_data=f"pay_bal:{product['id']}",
+        style="primary",
+        **_icon_kwargs(icons.get("pay_balance"), use_icons)
+    )
+    builder.button(
+        text="Оплатить в рублях",
+        callback_data=f"pay_rub:{product['id']}",
+        style="primary",
+        **_icon_kwargs(icons.get("pay_rub"), use_icons)
+    )
+    builder.button(
+        text="⬅️ Назад в магазин", callback_data="shop", style="primary"
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+async def show_pay_choice(message, product):
+    rub = with_commission(product["price"])
+    text = (
+        f"🛒 {product['title']}\n\n"
+        f"💰 С баланса: {product['price']} ₽ "
+        f"(у тебя {get_balance(message.chat.id)} ₽)\n"
+        f"💳 В рублях: {rub} ₽"
+        + (" (с учётом комиссии платёжной системы)"
+           if rub != product["price"] else "")
+        + "\n\nВыбери способ оплаты:"
+    )
+    await answer_with_icon_fallback(
+        message, text, lambda use_icons: pay_choice_menu(product, use_icons)
+    )
+
+
+def _active_product(product_id):
+    with db() as con:
+        return con.execute(
+            "SELECT * FROM products WHERE id = ? AND active = 1",
+            (product_id,)
+        ).fetchone()
+
+
+@dp.callback_query(F.data.startswith("pay_bal:"))
+async def pay_with_balance(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        product = _active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+    if not product or product["stock"] <= 0:
+        await callback.message.answer(
+            "К сожалению, товара сейчас нет в наличии.",
+            reply_markup=back_menu()
+        )
+        return
+    await buy_with_balance(callback, product)
+
+
+@dp.callback_query(F.data.startswith("pay_rub:"))
+async def pay_with_rub(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        product = _active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+    if not product or product["stock"] <= 0:
+        await callback.message.answer(
+            "К сожалению, товара сейчас нет в наличии.",
+            reply_markup=back_menu()
+        )
+        return
+
+    user = callback.from_user
+    amount = with_commission(product["price"])
+    try:
+        tx = await platega_create(
+            user.id, user.username, amount,
+            description=f"Gold Store: {product['title']}"[:200]
+        )
+        tx_id, url = tx["transactionId"], tx["url"]
+    except Exception:
+        log.exception("Не удалось создать платёж Platega")
+        await callback.message.answer(
+            "⚠️ Не удалось создать платёж. Попробуй позже.",
+            reply_markup=back_menu()
+        )
+        return
+
+    with db() as con:
+        pid = con.execute(
+            "INSERT INTO topups (user_id, tx_id, amount, kind, product_id, "
+            "created_at) VALUES (?, ?, ?, 'purchase', ?, ?)",
+            (user.id, tx_id, amount, product["id"],
+             datetime.utcnow().isoformat())
+        ).lastrowid
+
+    await callback.message.answer(
+        f"💳 Оплата: {product['title']}\n"
+        f"Сумма: {amount} ₽\n\n"
+        "Нажми «Оплатить». Заказ оформится автоматически после оплаты "
+        "(ссылка действует 15 минут).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Оплатить", url=url)],
+            [InlineKeyboardButton(
+                text="🔄 Проверить оплату",
+                callback_data=f"topup_check:{pid}"
+            )],
+        ])
+    )
+
+
+@dp.message(Command("button_icon"))
+async def button_icon_cmd(message: Message):
+    """/button_icon баланс | <Premium Emoji>  (или | - чтобы убрать)"""
+    if not is_admin(message.from_user.id):
+        return
+
+    full = message.text or ""
+    body = full.split(None, 1)[1] if len(full.split(None, 1)) > 1 else ""
+    name, _, tail = body.partition("|")
+    key = BUTTON_ICON_KEYS.get(name.strip().casefold())
+
+    if not key or not tail.strip():
+        await message.answer(
+            "Формат:\n/button_icon баланс | Premium Emoji\n"
+            "/button_icon рубли | Premium Emoji\n"
+            "Чтобы убрать иконку: /button_icon баланс | -"
+        )
+        return
+
+    if tail.strip() == "-":
+        with db() as con:
+            con.execute("DELETE FROM button_icons WHERE name = ?", (key,))
+        await message.answer("✅ Иконка кнопки убрана.")
+        return
+
+    icon_id = next(
+        (e.custom_emoji_id for e in (message.entities or [])
+         if e.type == "custom_emoji"), None
+    )
+    if not icon_id:
+        await message.answer("⚠️ Вставь Premium Emoji после «|».")
+        return
+
+    with db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO button_icons VALUES (?, ?)",
+            (key, icon_id)
+        )
+    await message.answer("✅ Иконка кнопки сохранена.")
 
 
 @dp.callback_query(F.data.startswith("buy:"))
@@ -2461,7 +2632,7 @@ async def buy_product(callback: CallbackQuery):
         """, (product_id,)).fetchone()
 
     if product and product["stock"] > 0 and platega_enabled():
-        await buy_with_balance(callback, product)
+        await show_pay_choice(callback.message, product)
         return
 
     with db() as con:
@@ -2571,6 +2742,12 @@ PLATEGA_SECRET = os.getenv("PLATEGA_SECRET", "").strip()
 PLATEGA_BASE_URL = (
     os.getenv("PLATEGA_BASE_URL") or "https://api.payplatform.cc"
 ).rstrip("/")
+try:
+    PLATEGA_COMMISSION = float(
+        os.getenv("PLATEGA_COMMISSION_PERCENT", "0").replace(",", ".")
+    )
+except ValueError:
+    PLATEGA_COMMISSION = 0.0
 TOPUP_MIN, TOPUP_MAX = 50, 50000
 TOPUP_AMOUNTS = (100, 300, 500, 1000)
 TOPUP_TTL_HOURS = 2
@@ -2589,10 +2766,11 @@ def _platega_headers():
     }
 
 
-async def platega_create(user_id, username, amount):
+async def platega_create(user_id, username, amount, description=None):
     payload = {
         "paymentDetails": {"amount": amount, "currency": "RUB"},
-        "description": f"Пополнение баланса Gold Store, {amount} ₽",
+        "description": description
+        or f"Пополнение баланса Gold Store, {amount} ₽",
         "payload": str(user_id),
         "metadata": {
             "userId": str(user_id),
@@ -2733,8 +2911,19 @@ async def topup_custom(callback: CallbackQuery):
     )
 
 
+def with_commission(price):
+    """Сумма к оплате в рублях с учётом комиссии Platega."""
+    if PLATEGA_COMMISSION <= 0:
+        return int(price)
+    return int(math.ceil(price / (1 - PLATEGA_COMMISSION / 100)))
+
+
 async def credit_topup(topup_id):
-    """Начисляет оплаченное пополнение ровно один раз."""
+    """Обрабатывает оплаченный платёж ровно один раз.
+
+    Пополнение: начисляет баланс. Покупка в рублях: создаёт заказ;
+    если товар успел закончиться, зачисляет оплаченную сумму на баланс.
+    Возвращает dict с полями платежа и order_id, либо None."""
     with db() as con:
         row = con.execute(
             "SELECT * FROM topups WHERE id = ?", (topup_id,)
@@ -2747,23 +2936,99 @@ async def credit_topup(topup_id):
         ).rowcount
         if not changed:
             return None
+
+        result = dict(row)
+        result["order_id"] = None
+
+        if row["kind"] == "purchase":
+            product = con.execute(
+                "SELECT * FROM products WHERE id = ?", (row["product_id"],)
+            ).fetchone()
+            took = con.execute(
+                "UPDATE products SET stock = stock - 1 "
+                "WHERE id = ? AND stock > 0", (row["product_id"],)
+            ).rowcount
+            if took and product:
+                uname = con.execute(
+                    "SELECT username FROM users WHERE user_id = ?",
+                    (row["user_id"],)
+                ).fetchone()
+                result["order_id"] = con.execute("""
+                    INSERT INTO orders (user_id, username, product_id,
+                                        total, status, created_at)
+                    VALUES (?, ?, ?, ?, 'new', ?)
+                """, (
+                    row["user_id"], (uname["username"] if uname else "") or "",
+                    row["product_id"], product["price"],
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                )).lastrowid
+                result["title"] = product["title"]
+                result["price"] = product["price"]
+                return result
+
         con.execute(
             "UPDATE users SET balance = balance + ? WHERE user_id = ?",
             (row["amount"], row["user_id"])
         )
-    return row
+    return result
 
 
 async def notify_credited(row):
     try:
+        if row["kind"] == "purchase" and row["order_id"]:
+            await bot.send_message(
+                row["user_id"],
+                f"✅ Заказ №{row['order_id']} оплачен!\n\n"
+                f"📦 Товар: {row['title']}\n"
+                f"💰 Оплачено: {row['amount']} ₽\n\n"
+                "Администратор скоро выдаст товар.",
+                reply_markup=back_menu()
+            )
+            await notify_admin_paid_order(
+                row["order_id"], row["title"], row["price"],
+                row["user_id"], "в рублях через Platega"
+            )
+            return
+        extra = ""
+        if row["kind"] == "purchase":
+            extra = ("Товар закончился, пока шла оплата, "
+                     "поэтому сумма зачислена на баланс.\n")
         await bot.send_message(
             row["user_id"],
-            f"✅ Баланс пополнен на {row['amount']} ₽.\n"
+            f"✅ Баланс пополнен на {row['amount']} ₽.\n{extra}"
             f"💰 Сейчас на балансе: {get_balance(row['user_id'])} ₽",
             reply_markup=back_menu()
         )
     except Exception:
-        log.exception("Не удалось уведомить о пополнении")
+        log.exception("Не удалось уведомить о платеже")
+
+
+async def notify_admin_paid_order(order_id, title, price, user_id, via):
+    if not ADMIN_ID:
+        return
+    with db() as con:
+        u = con.execute(
+            "SELECT username FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    username = (u["username"] if u else None) or "не указан"
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"🛒 Оплаченный заказ №{order_id} ({via})\n\n"
+            f"Товар: {title}\n"
+            f"Сумма: {price} ₽\n"
+            f"ID: {user_id}\n"
+            f"Username: @{username}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text=f"✅ Подтвердить №{order_id}",
+                    callback_data=f"confirm_order:{order_id}",
+                    style="success"
+                )
+            ]])
+        )
+    except Exception:
+        log.exception("Не удалось отправить уведомление админу")
 
 
 @dp.callback_query(F.data.startswith("topup_check:"))
