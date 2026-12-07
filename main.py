@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import os
 import sqlite3
 from datetime import datetime
@@ -40,11 +42,17 @@ except ValueError:
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в переменных Railway")
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+log = logging.getLogger("goldstore")
+
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
 admin_document_states = {}
-product_add_states = {}
+product_add_states = {}  # кэш; источник правды — таблица admin_states
 
 
 # =========================
@@ -96,6 +104,13 @@ def init_db():
             CREATE TABLE IF NOT EXISTS documents (
                 name TEXT PRIMARY KEY,
                 content TEXT NOT NULL
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS admin_states (
+                user_id INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL
             )
         """)
 
@@ -158,6 +173,61 @@ def save_document(name, content):
 
 def is_admin(user_id):
     return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+# Состояние добавления товара хранится в БД (/data), поэтому не теряется
+# при перезапуске или редеплое контейнера.
+
+def load_product_state(user_id):
+    state = product_add_states.get(user_id)
+
+    if state is not None:
+        return state
+
+    try:
+        with db() as con:
+            row = con.execute(
+                "SELECT payload FROM admin_states WHERE user_id = ?",
+                (user_id,)
+            ).fetchone()
+    except Exception:
+        log.exception("Не удалось прочитать admin_states")
+        return None
+
+    if not row:
+        return None
+
+    state = json.loads(row["payload"])
+    product_add_states[user_id] = state
+    return state
+
+
+def save_product_state(user_id, state):
+    product_add_states[user_id] = state
+
+    with db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO admin_states (user_id, payload) "
+            "VALUES (?, ?)",
+            (user_id, json.dumps(state, ensure_ascii=False))
+        )
+
+
+def clear_product_state(user_id):
+    product_add_states.pop(user_id, None)
+
+    try:
+        with db() as con:
+            con.execute(
+                "DELETE FROM admin_states WHERE user_id = ?", (user_id,)
+            )
+    except Exception:
+        log.exception("Не удалось очистить admin_states")
+
+
+def entity_summary(message):
+    entities = list(message.entities or []) + list(message.caption_entities or [])
+    return [e.type for e in entities]
 
 
 # =========================
@@ -272,6 +342,54 @@ class SubscriptionMiddleware(BaseMiddleware):
 
         return await handler(event, data)
 
+
+class AdminLogMiddleware(BaseMiddleware):
+    """Логирует каждое сообщение админа до фильтров и проверки состояния."""
+
+    async def __call__(self, handler, event, data):
+        message = event.message
+
+        if message is not None and message.from_user is not None \
+                and is_admin(message.from_user.id):
+            types = entity_summary(message)
+            log.info(
+                "ADMIN IN update=%s msg=%s content_type=%s "
+                "text_len=%s entities=%s types=%s "
+                "product_state=%s doc_state=%s",
+                event.update_id,
+                message.message_id,
+                message.content_type,
+                len(message.text or message.caption or ""),
+                len(types),
+                sorted(set(str(t) for t in types)),
+                (load_product_state(message.from_user.id) or {}).get("step"),
+                admin_document_states.get(message.from_user.id),
+            )
+
+        return await handler(event, data)
+
+
+dp.update.outer_middleware(AdminLogMiddleware())
+
+
+@dp.error()
+async def on_error(event):
+    log.error("Необработанное исключение: %r", event.exception,
+              exc_info=event.exception)
+
+    message = event.update.message
+
+    if message is not None and message.from_user is not None \
+            and is_admin(message.from_user.id):
+        try:
+            await message.answer(
+                "⚠️ Внутренняя ошибка бота. Введённые данные сохранены, "
+                "попробуй ещё раз."
+            )
+        except Exception:
+            log.exception("Не удалось уведомить админа об ошибке")
+
+    return True
 
 dp.message.middleware(SubscriptionMiddleware())
 dp.callback_query.middleware(SubscriptionMiddleware())
@@ -586,9 +704,9 @@ async def admin_add_product(callback: CallbackQuery):
 
     await callback.answer()
 
-    product_add_states[callback.from_user.id] = {
+    save_product_state(callback.from_user.id, {
         "step": "category"
-    }
+    })
 
     await callback.message.answer(
         "➕ Добавление товара\n\n"
@@ -599,7 +717,7 @@ async def admin_add_product(callback: CallbackQuery):
 
 async def process_product_add(message: Message):
     user_id = message.from_user.id
-    state = product_add_states.get(user_id)
+    state = load_product_state(user_id)
 
     if not state:
         return False
@@ -607,7 +725,7 @@ async def process_product_add(message: Message):
     value = (message.text or "").strip()
 
     if value == "/cancel":
-        product_add_states.pop(user_id, None)
+        clear_product_state(user_id)
         await message.answer("❌ Добавление товара отменено.")
         return True
 
@@ -620,6 +738,7 @@ async def process_product_add(message: Message):
     if step == "category":
         state["category"] = value
         state["step"] = "title"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 2/5.\n\n"
@@ -629,6 +748,7 @@ async def process_product_add(message: Message):
     elif step == "title":
         state["title"] = value
         state["step"] = "description"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 3/5.\n\n"
@@ -636,8 +756,10 @@ async def process_product_add(message: Message):
         )
 
     elif step == "description":
+        # Описание сохраняется ДО ответа: при сбое отправки оно не теряется.
         state["description"] = value
         state["step"] = "price"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 4/5.\n\n"
@@ -659,6 +781,7 @@ async def process_product_add(message: Message):
 
         state["price"] = price
         state["step"] = "stock"
+        save_product_state(user_id, state)
 
         await message.answer(
             "Шаг 5/5.\n\n"
@@ -696,7 +819,7 @@ async def process_product_add(message: Message):
                 stock
             ))
 
-        product_add_states.pop(user_id, None)
+        clear_product_state(user_id)
 
         await message.answer(
             "✅ Товар успешно добавлен!\n\n"
@@ -756,8 +879,8 @@ async def cancel_edit(message: Message):
         admin_document_states.pop(message.from_user.id, None)
         cancelled = True
 
-    if message.from_user.id in product_add_states:
-        product_add_states.pop(message.from_user.id, None)
+    if load_product_state(message.from_user.id):
+        clear_product_state(message.from_user.id)
         cancelled = True
 
     if cancelled:
@@ -773,6 +896,26 @@ async def receive_text(message: Message):
     if not is_admin(user_id):
         return
 
+    try:
+        await handle_admin_text(message)
+    except Exception:
+        log.exception(
+            "Ошибка обработки текста админа (len=%s)",
+            len(message.text or "")
+        )
+        # Состояние остаётся в БД, ранее принятые поля не теряются.
+        try:
+            await message.answer(
+                "⚠️ Не удалось обработать сообщение. Введённые данные "
+                "сохранены, отправь это сообщение ещё раз или /cancel."
+            )
+        except Exception:
+            log.exception("Не удалось отправить сообщение об ошибке")
+
+
+async def handle_admin_text(message: Message):
+    user_id = message.from_user.id
+
     # Сначала проверяем, идёт ли добавление товара.
     if await process_product_add(message):
         return
@@ -781,6 +924,12 @@ async def receive_text(message: Message):
     document_name = admin_document_states.get(user_id)
 
     if not document_name:
+        # Раньше здесь был молчаливый return.
+        await message.answer(
+            "ℹ️ Сейчас нет активного шага (после перезапуска бота "
+            "состояние документов сбрасывается). "
+            "Открой /admin и начни действие заново."
+        )
         return
 
     content = message.text.strip()
@@ -966,10 +1115,22 @@ async def product_card(callback: CallbackQuery):
         f"🔥 Продано: {product['sold']}"
     )
 
-    await callback.message.answer(
-        text,
-        reply_markup=product_menu(product_id)
-    )
+    if len(text) <= 4096:
+        await callback.message.answer(
+            text,
+            reply_markup=product_menu(product_id)
+        )
+    else:
+        # Лимит Telegram — 4096 символов: длинное описание шлём частями.
+        parts = [text[i:i + 4096] for i in range(0, len(text), 4096)]
+
+        for part in parts[:-1]:
+            await callback.message.answer(part)
+
+        await callback.message.answer(
+            parts[-1],
+            reply_markup=product_menu(product_id)
+        )
 
 
 # =========================
