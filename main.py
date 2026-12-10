@@ -2109,9 +2109,8 @@ async def admin_view_document(callback: CallbackQuery):
 
     document_text = get_document(document_name)
 
-    await callback.message.answer(
-        document_text[:4000],
-        reply_markup=document_admin_menu()
+    await answer_document(
+        callback.message, document_text, document_admin_menu()
     )
 
 
@@ -3133,13 +3132,21 @@ async def help_page(callback: CallbackQuery):
     )
 
 
+async def answer_document(message, text, reply_markup=None):
+    """Документ может быть длиннее лимита Telegram (4096) — шлём частями,
+    клавиатура только под последней."""
+    chunks = split_with_entities(text, [])
+    for index, (chunk, _) in enumerate(chunks):
+        last = index == len(chunks) - 1
+        await message.answer(chunk, reply_markup=reply_markup if last else None)
+
+
 @dp.callback_query(F.data == "privacy")
 async def privacy(callback: CallbackQuery):
     await callback.answer()
 
-    await callback.message.answer(
-        get_document("privacy"),
-        reply_markup=back_menu()
+    await answer_document(
+        callback.message, get_document("privacy"), back_menu()
     )
 
 
@@ -3147,9 +3154,8 @@ async def privacy(callback: CallbackQuery):
 async def rules(callback: CallbackQuery):
     await callback.answer()
 
-    await callback.message.answer(
-        get_document("rules"),
-        reply_markup=back_menu()
+    await answer_document(
+        callback.message, get_document("rules"), back_menu()
     )
 
 
