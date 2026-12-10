@@ -2504,9 +2504,18 @@ def _active_product(product_id):
         ).fetchone()
 
 
+PAYMENTS_ENABLED = os.getenv("PAYMENTS_ENABLED", "").lower() in (
+    "1", "true", "yes"
+)
+PAYMENT_STUB_TEXT = "Оплата пока недоступна."
+
+
 @dp.callback_query(F.data.startswith("pay_bal:"))
 async def pay_with_balance(callback: CallbackQuery):
     await callback.answer()
+    if not PAYMENTS_ENABLED:
+        await callback.message.answer(PAYMENT_STUB_TEXT)
+        return
     try:
         product = _active_product(int(callback.data.split(":")[1]))
     except (ValueError, IndexError):
@@ -2523,6 +2532,9 @@ async def pay_with_balance(callback: CallbackQuery):
 @dp.callback_query(F.data.startswith("pay_rub:"))
 async def pay_with_rub(callback: CallbackQuery):
     await callback.answer()
+    if not PAYMENTS_ENABLED:
+        await callback.message.answer(PAYMENT_STUB_TEXT)
+        return
     try:
         product = _active_product(int(callback.data.split(":")[1]))
     except (ValueError, IndexError):
@@ -2617,6 +2629,9 @@ async def button_icon_cmd(message: Message):
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy_product(callback: CallbackQuery):
     await callback.answer()
+    if not PAYMENTS_ENABLED:
+        await callback.message.answer(PAYMENT_STUB_TEXT)
+        return
 
     try:
         product_id = int(callback.data.split(":")[1])
