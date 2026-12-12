@@ -1188,6 +1188,8 @@ ADMIN_COMMANDS_TEXT = (
     "/zeto_link <наш ID> <ID Zetocnik> — привязать товар "
     "(остаток и автовыдача)\n"
     "/zeto_unlink <наш ID> — снять привязку\n"
+    "/zeto_deliver <наш заказ> <заказ Zetocnik> — дослать выдачу "
+    "уже купленного заказа\n"
     "/zeto_test <наш ID> — тестовый заказ себе без оплаты"
 )
 
@@ -3534,7 +3536,11 @@ async def zeto_fulfill(order_id):
                 "payment_method": "wallet",
             })
             data = body.get("data") or {}
-            zid = data.get("id") or data.get("order_id")
+            zorders = data.get("orders") or []
+            zid = (
+                (zorders[0].get("order_id") or zorders[0].get("id"))
+                if zorders else None
+            ) or data.get("id") or data.get("order_id")
             if zid is None:
                 raise RuntimeError(f"нет id заказа в ответе: {str(body)[:300]}")
             with db() as con:
@@ -3702,6 +3708,53 @@ async def zeto_test_cmd(message: Message):
         "Покупаю у Zetocnik..."
     )
     await zeto_fulfill(order_id)
+
+
+@dp.message(Command("zeto_deliver"))
+async def zeto_deliver_cmd(message: Message):
+    """Забрать выдачу уже купленного заказа Zetocnik и отправить
+    покупателю нашего заказа: /zeto_deliver <наш заказ> <заказ Zetocnik>"""
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        _, our, zid = (message.text or "").split()[:3]
+        our = int(our)
+        int(zid)
+    except ValueError:
+        await message.answer(
+            "Формат: /zeto_deliver <наш номер заказа> <номер заказа "
+            "в Zetocnik>"
+        )
+        return
+    with db() as con:
+        row = con.execute(
+            "SELECT o.user_id, p.title FROM orders o "
+            "JOIN products p ON p.id = o.product_id WHERE o.id = ?",
+            (our,)
+        ).fetchone()
+    if not row:
+        await message.answer("Заказ не найден.")
+        return
+    try:
+        d = await zeto_request("GET", f"/orders/{zid}/delivery")
+    except Exception as error:
+        await message.answer(f"⚠️ {error}")
+        return
+    text = delivery_to_text(d.get("data"))
+    if not text:
+        await message.answer("Выдача пустая.")
+        return
+    for chunk, _e in split_with_entities(text, [], 4000):
+        await bot.send_message(
+            row["user_id"],
+            f"📦 Заказ №{our}: {row['title']}\n\n{chunk}"
+        )
+    with db() as con:
+        con.execute(
+            "UPDATE orders SET status = 'confirmed', zeto_order_id = ? "
+            "WHERE id = ?", (zid, our)
+        )
+    await message.answer(f"✅ Выдача отправлена покупателю заказа №{our}.")
 
 
 @dp.message(Command("zeto_unlink"))
