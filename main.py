@@ -1,5 +1,6 @@
 import asyncio
 import aiohttp
+import html
 import json
 import logging
 import math
@@ -3507,6 +3508,49 @@ def delivery_to_text(node):
     return str(node)
 
 
+def delivery_items(data):
+    """Список выданных позиций (каждая — отдельная строка с данными)."""
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        out = []
+        for it in data["items"]:
+            t = delivery_to_text(
+                it.get("data") if isinstance(it, dict) and "data" in it
+                else it
+            )
+            if t:
+                out.append(t)
+        return out
+    t = delivery_to_text(data)
+    return [t] if t else []
+
+
+async def send_delivery(user_id, order_id, items):
+    """Сообщение «Данные покупки» покупателю."""
+    with db() as con:
+        o = con.execute(
+            "SELECT o.total, o.created_at, p.title FROM orders o "
+            "JOIN products p ON p.id = o.product_id WHERE o.id = ?",
+            (order_id,)
+        ).fetchone()
+    title = html.escape(str(o["title"]))
+    head = (
+        "🔐 <b>Данные покупки</b>\n\n"
+        f"Заказ: #{order_id}\n"
+        f"Товар: <b>{title}</b> x{len(items)}\n"
+        f"{o['total']} ₽ · {o['created_at']}\n\n"
+    )
+    parts, cur = [], head
+    for i, item in enumerate(items, 1):
+        line = f"{i}. <code>{html.escape(item)}</code>\n"
+        if len(cur) + len(line) > 3800 and cur != head:
+            parts.append(cur)
+            cur = ""
+        cur += line
+    parts.append(cur)
+    for part in parts:
+        await bot.send_message(user_id, part, parse_mode="HTML")
+
+
 async def zeto_fulfill(order_id):
     """Покупает товар у Zetocnik с их баланса и отправляет выдачу
     покупателю. Ровно один раз на заказ."""
@@ -3549,15 +3593,15 @@ async def zeto_fulfill(order_id):
                     (str(zid), order_id)
                 )
 
-            text = delivery_to_text(data.get("delivery"))
+            items = delivery_items(data.get("delivery"))
             for _ in range(6):
-                if text:
+                if items:
                     break
                 d = await zeto_request("GET", f"/orders/{zid}/delivery")
-                text = delivery_to_text(d.get("data"))
-                if not text:
+                items = delivery_items(d.get("data"))
+                if not items:
                     await asyncio.sleep(3)
-            if not text:
+            if not items:
                 raise RuntimeError("выдача пустая")
         except Exception as error:
             log.exception("Zetocnik: заказ %s не выполнен", order_id)
@@ -3586,12 +3630,7 @@ async def zeto_fulfill(order_id):
                     pass
             return
 
-        for chunk, _e in split_with_entities(text, [], 4000):
-            await bot.send_message(
-                row["user_id"],
-                f"📦 Заказ №{order_id}: {row['title']}\n\n{chunk}"
-                if chunk == text else chunk
-            )
+        await send_delivery(row["user_id"], order_id, items)
         with db() as con:
             changed = con.execute(
                 "UPDATE orders SET status = 'confirmed' "
@@ -3740,15 +3779,11 @@ async def zeto_deliver_cmd(message: Message):
     except Exception as error:
         await message.answer(f"⚠️ {error}")
         return
-    text = delivery_to_text(d.get("data"))
-    if not text:
+    items = delivery_items(d.get("data"))
+    if not items:
         await message.answer("Выдача пустая.")
         return
-    for chunk, _e in split_with_entities(text, [], 4000):
-        await bot.send_message(
-            row["user_id"],
-            f"📦 Заказ №{our}: {row['title']}\n\n{chunk}"
-        )
+    await send_delivery(row["user_id"], our, items)
     with db() as con:
         con.execute(
             "UPDATE orders SET status = 'confirmed', zeto_order_id = ? "
