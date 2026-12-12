@@ -910,6 +910,13 @@ def admin_menu():
         ],
         [
             InlineKeyboardButton(
+                text="🆔 ID наших товаров",
+                callback_data="admin_product_ids",
+                style="primary"
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 text="📋 Список команд",
                 callback_data="admin_commands",
                 style="primary"
@@ -1176,12 +1183,47 @@ ADMIN_COMMANDS_TEXT = (
     "(купить, магазин, профиль, usdt, stars и др.); «-» вместо эмодзи "
     "убирает\n"
     "/button_icons — список кнопок и где уже стоят иконки\n"
+    "Кнопка «ID наших товаров» в /admin — список ID товаров\n"
     "/zeto_products — товары и баланс Zetocnik\n"
     "/zeto_link <наш ID> <ID Zetocnik> — привязать товар "
     "(остаток и автовыдача)\n"
     "/zeto_unlink <наш ID> — снять привязку\n"
     "/zeto_test <наш ID> — тестовый заказ себе без оплаты"
 )
+
+
+@dp.callback_query(F.data == "admin_product_ids")
+async def admin_product_ids(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    with db() as con:
+        rows = con.execute(
+            "SELECT id, title, category, price, stock, zeto_id "
+            "FROM products WHERE active = 1 ORDER BY category, id"
+        ).fetchall()
+    if not rows:
+        await callback.message.answer("Товаров пока нет.")
+        return
+    lines = [
+        f"{'🟢' if r['stock'] > 0 else '🔴'} {r['id']} — {r['title']} — "
+        f"{r['price']} ₽ (в наличии: {r['stock']})"
+        + (f" · Zetocnik {r['zeto_id']}" if r["zeto_id"] else "")
+        for r in rows
+    ]
+    text = ("🆔 ID наших товаров\n\n" + "\n".join(lines) +
+            "\n\nПривязка: /zeto_link <наш ID> <ID Zetocnik>")
+    chunks = split_with_entities(text, [], 4000)
+    for i, (chunk, _e) in enumerate(chunks):
+        await callback.message.answer(
+            chunk,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="⬅️ В админ-панель",
+                                     callback_data="admin_back",
+                                     style="primary")
+            ]]) if i == len(chunks) - 1 else None
+        )
 
 
 @dp.callback_query(F.data == "admin_commands")
