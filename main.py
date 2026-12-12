@@ -24,6 +24,8 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LabeledPrice,
+    PreCheckoutQuery,
     FSInputFile
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -900,6 +902,13 @@ def admin_menu():
         ],
         [
             InlineKeyboardButton(
+                text="📋 Список команд",
+                callback_data="admin_commands",
+                style="primary"
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 text="⬅️ Главное меню",
                 callback_data="home",
                 style="primary"
@@ -1143,6 +1152,38 @@ async def admin_command(message: Message):
         "⚙️ Админ-панель Gold Store\n\n"
         "Выбери нужное действие:",
         reply_markup=admin_menu()
+    )
+
+
+ADMIN_COMMANDS_TEXT = (
+    "📋 Список команд\n\n"
+    "/start — главное меню\n"
+    "/myid — узнать свой ID\n"
+    "/admin — админ-панель\n"
+    "/orders — последние заявки\n"
+    "/add — добавить товар (быстрый формат)\n"
+    "/cancel — отменить текущее действие\n"
+    "/category_icon — Premium Emoji для категории\n"
+    "/button_icon <кнопка> | <эмодзи> — Premium Emoji на кнопку "
+    "(купить, магазин, профиль, usdt, stars и др.); «-» вместо эмодзи "
+    "убирает\n"
+    "/button_icons — список кнопок и где уже стоят иконки"
+)
+
+
+@dp.callback_query(F.data == "admin_commands")
+async def admin_commands(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.answer(
+        ADMIN_COMMANDS_TEXT,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="⬅️ В админ-панель",
+                                 callback_data="admin_back",
+                                 style="primary")
+        ]])
     )
 
 
@@ -2440,12 +2481,56 @@ async def buy_with_balance(callback, product):
     )
 
 
-BUTTON_ICON_KEYS = {
-    "balance": "pay_balance", "баланс": "pay_balance",
-    "с баланса": "pay_balance", "pay_balance": "pay_balance",
-    "rub": "pay_rub", "руб": "pay_rub", "рубли": "pay_rub",
-    "в рублях": "pay_rub", "pay_rub": "pay_rub",
+# Ключ кнопки = callback_data до первого ":" -> понятное название.
+BUTTON_LABELS = {
+    "shop": "Магазин",
+    "balance": "Пополнить баланс",
+    "profile": "Профиль",
+    "help": "Помощь",
+    "privacy": "Политика конфиденциальности",
+    "rules": "Пользовательское соглашение",
+    "home": "Назад в меню / Главное меню",
+    "check_subscription": "Проверить подписку",
+    "cat": "Кнопки категорий",
+    "product": "Кнопки товаров",
+    "buy": "Купить",
+    "pay_usdt": "Оплата USDT",
+    "pay_stars": "Оплата Stars",
+    "topup": "Суммы пополнения",
+    "topup_custom": "Другая сумма",
+    "topup_check": "Проверить оплату",
+    "confirm_order": "Подтвердить заказ",
+    "admin_edit": "Изменить политику / соглашение",
+    "admin_add_product": "Добавить товар",
+    "admin_users": "Сколько людей в боте",
+    "admin_restock": "Пополнить товар",
+    "admin_products": "Изменить / удалить товар",
+    "admin_documents": "Просмотреть документы",
+    "admin_orders": "Последние заявки",
+    "admin_commands": "Список команд",
+    "admin_back": "В админ-панель",
 }
+
+BUTTON_ALIASES = {
+    "баланс": "balance", "с баланса": "balance", "pay_balance": "balance",
+    "usdt": "pay_usdt", "ustd": "pay_usdt", "оплата usdt": "pay_usdt",
+    "stars": "pay_stars", "звезды": "pay_stars", "звёзды": "pay_stars",
+    "оплата stars": "pay_stars",
+    "купить": "buy", "магазин": "shop", "профиль": "profile",
+    "помощь": "help", "назад": "home", "меню": "home",
+    "политика": "privacy", "соглашение": "rules",
+    "пополнить": "balance", "пополнить баланс": "balance",
+}
+
+
+def resolve_button_key(name):
+    name = (name or "").strip().casefold()
+    if name in BUTTON_ALIASES:
+        return BUTTON_ALIASES[name]
+    for key, label in BUTTON_LABELS.items():
+        if name == key or name == label.casefold():
+            return key
+    return None
 
 
 def get_button_icons():
@@ -2456,21 +2541,71 @@ def get_button_icons():
         }
 
 
-def pay_choice_menu(product, use_icons=True):
-    icons = get_button_icons() if use_icons else {}
-    rub = with_commission(product["price"])
+def apply_button_icons(markup, icons):
+    """Возвращает копию клавиатуры с Premium Emoji на кнопках."""
+    if not isinstance(markup, InlineKeyboardMarkup) or not icons:
+        return markup
+    rows = []
+    for row in markup.inline_keyboard:
+        new_row = []
+        for btn in row:
+            key = (btn.callback_data or "").split(":")[0]
+            icon = icons.get(key)
+            if icon and not getattr(btn, "icon_custom_emoji_id", None):
+                btn = btn.model_copy(update={"icon_custom_emoji_id": icon})
+            new_row.append(btn)
+        rows.append(new_row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def button_icons_session_middleware(make_request, bot_, method):
+    """Подставляет Premium Emoji на любые inline-кнопки при отправке.
+    Если Telegram отклонил иконки (нет Premium) - шлём без них."""
+    markup = getattr(method, "reply_markup", None)
+    if isinstance(markup, InlineKeyboardMarkup):
+        try:
+            icons = get_button_icons()
+        except Exception:
+            icons = {}
+        if icons:
+            patched = apply_button_icons(markup, icons)
+            try:
+                return await make_request(
+                    bot_, method.model_copy(update={"reply_markup": patched})
+                )
+            except TelegramBadRequest as e:
+                log.warning("иконки кнопок отклонены: %s", e)
+    return await make_request(bot_, method)
+
+
+bot.session.middleware(button_icons_session_middleware)
+
+
+# ---- Оплата: USDT (Crypto Pay) и Telegram Stars ----
+
+CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
+CRYPTO_PAY_URL = (
+    os.getenv("CRYPTO_PAY_URL") or "https://pay.crypt.bot/api"
+).rstrip("/")
+try:
+    RUB_PER_STAR = float(os.getenv("RUB_PER_STAR", "1.3").replace(",", "."))
+except ValueError:
+    RUB_PER_STAR = 1.3
+
+
+def stars_price(price_rub):
+    return max(1, int(math.ceil(price_rub / RUB_PER_STAR)))
+
+
+def pay_choice_menu(product):
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="Оплатить с баланса",
-        callback_data=f"pay_bal:{product['id']}",
-        style="primary",
-        **_icon_kwargs(icons.get("pay_balance"), use_icons)
+        text="💲 Оплата USDT",
+        callback_data=f"pay_usdt:{product['id']}", style="primary"
     )
     builder.button(
-        text="Оплатить в рублях",
-        callback_data=f"pay_rub:{product['id']}",
-        style="primary",
-        **_icon_kwargs(icons.get("pay_rub"), use_icons)
+        text="⭐ Оплата Stars",
+        callback_data=f"pay_stars:{product['id']}", style="primary"
     )
     builder.button(
         text="⬅️ Назад в магазин", callback_data="shop", style="primary"
@@ -2480,18 +2615,12 @@ def pay_choice_menu(product, use_icons=True):
 
 
 async def show_pay_choice(message, product):
-    rub = with_commission(product["price"])
-    text = (
+    await message.answer(
         f"🛒 {product['title']}\n\n"
-        f"💰 С баланса: {product['price']} ₽ "
-        f"(у тебя {get_balance(message.chat.id)} ₽)\n"
-        f"💳 В рублях: {rub} ₽"
-        + (" (с учётом комиссии платёжной системы)"
-           if rub != product["price"] else "")
-        + "\n\nВыбери способ оплаты:"
-    )
-    await answer_with_icon_fallback(
-        message, text, lambda use_icons: pay_choice_menu(product, use_icons)
+        f"💰 Цена: {product['price']} ₽\n"
+        f"⭐ В Stars: {stars_price(product['price'])}\n\n"
+        "Выбери способ оплаты:",
+        reply_markup=pay_choice_menu(product)
     )
 
 
@@ -2503,60 +2632,77 @@ def _active_product(product_id):
         ).fetchone()
 
 
-PAYMENTS_ENABLED = os.getenv("PAYMENTS_ENABLED", "").lower() in (
-    "1", "true", "yes"
-)
-PAYMENT_STUB_TEXT = "Оплата пока недоступна."
-
-
-@dp.callback_query(F.data.startswith("pay_bal:"))
-async def pay_with_balance(callback: CallbackQuery):
-    await callback.answer()
-    if not PAYMENTS_ENABLED:
-        await callback.message.answer(PAYMENT_STUB_TEXT)
-        return
+async def _product_for_payment(callback):
     try:
         product = _active_product(int(callback.data.split(":")[1]))
     except (ValueError, IndexError):
-        return
+        return None
     if not product or product["stock"] <= 0:
         await callback.message.answer(
             "К сожалению, товара сейчас нет в наличии.",
             reply_markup=back_menu()
         )
-        return
-    await buy_with_balance(callback, product)
+        return None
+    return product
 
 
-@dp.callback_query(F.data.startswith("pay_rub:"))
-async def pay_with_rub(callback: CallbackQuery):
-    await callback.answer()
-    if not PAYMENTS_ENABLED:
-        await callback.message.answer(PAYMENT_STUB_TEXT)
-        return
+async def crypto_api(method, params=None):
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20)
+    ) as http:
+        async with http.get(
+            f"{CRYPTO_PAY_URL}/{method}", params=params or {},
+            headers={"Crypto-Pay-API-Token": CRYPTO_PAY_TOKEN}
+        ) as resp:
+            body = await resp.json(content_type=None)
+            if resp.status != 200 or not (body or {}).get("ok"):
+                log.error("Crypto Pay %s: HTTP %s %s",
+                          method, resp.status, body)
+                raise RuntimeError(f"Crypto Pay HTTP {resp.status}")
+            return body["result"]
+
+
+async def crypto_status(invoice_id):
     try:
-        product = _active_product(int(callback.data.split(":")[1]))
-    except (ValueError, IndexError):
+        res = await crypto_api("getInvoices", {"invoice_ids": invoice_id})
+        items = res["items"] if isinstance(res, dict) else res
+        if not items:
+            return None
+        st = items[0].get("status")
+        return {"paid": "CONFIRMED", "expired": "CANCELED"}.get(st)
+    except Exception:
+        return None
+
+
+@dp.callback_query(F.data.startswith("pay_usdt:"))
+async def pay_with_usdt(callback: CallbackQuery):
+    await callback.answer()
+    product = await _product_for_payment(callback)
+    if not product:
         return
-    if not product or product["stock"] <= 0:
+    if not CRYPTO_PAY_TOKEN:
         await callback.message.answer(
-            "К сожалению, товара сейчас нет в наличии.",
+            "Оплата USDT пока не настроена. Попробуй Stars.",
             reply_markup=back_menu()
         )
         return
 
     user = callback.from_user
-    amount = with_commission(product["price"])
     try:
-        tx = await platega_create(
-            user.id, user.username, amount,
-            description=f"Gold Store: {product['title']}"[:200]
-        )
-        tx_id, url = tx["transactionId"], tx["url"]
+        inv = await crypto_api("createInvoice", {
+            "currency_type": "fiat", "fiat": "RUB",
+            "accepted_assets": "USDT",
+            "amount": str(product["price"]),
+            "description": f"Gold Store: {product['title']}"[:1000],
+            "payload": f"{user.id}:{product['id']}",
+            "expires_in": 3600,
+        })
+        invoice_id = str(inv["invoice_id"])
+        url = inv.get("bot_invoice_url") or inv.get("pay_url")
     except Exception:
-        log.exception("Не удалось создать платёж Platega")
+        log.exception("Не удалось создать счёт Crypto Pay")
         await callback.message.answer(
-            "⚠️ Не удалось создать платёж. Попробуй позже.",
+            "⚠️ Не удалось создать счёт. Попробуй позже.",
             reply_markup=back_menu()
         )
         return
@@ -2565,17 +2711,17 @@ async def pay_with_rub(callback: CallbackQuery):
         pid = con.execute(
             "INSERT INTO topups (user_id, tx_id, amount, kind, product_id, "
             "created_at) VALUES (?, ?, ?, 'purchase', ?, ?)",
-            (user.id, tx_id, amount, product["id"],
-             datetime.utcnow().isoformat())
+            (user.id, "crypto:" + invoice_id, product["price"],
+             product["id"], datetime.utcnow().isoformat())
         ).lastrowid
 
     await callback.message.answer(
-        f"💳 Оплата: {product['title']}\n"
-        f"Сумма: {amount} ₽\n\n"
+        f"💲 Оплата USDT: {product['title']}\n"
+        f"Сумма: {product['price']} ₽ (в USDT по курсу)\n\n"
         "Нажми «Оплатить». Заказ оформится автоматически после оплаты "
-        "(ссылка действует 15 минут).",
+        "(счёт действует 1 час).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Оплатить", url=url)],
+            [InlineKeyboardButton(text="💲 Оплатить", url=url)],
             [InlineKeyboardButton(
                 text="🔄 Проверить оплату",
                 callback_data=f"topup_check:{pid}"
@@ -2584,22 +2730,75 @@ async def pay_with_rub(callback: CallbackQuery):
     )
 
 
+@dp.callback_query(F.data.startswith("pay_stars:"))
+async def pay_with_stars(callback: CallbackQuery):
+    await callback.answer()
+    product = await _product_for_payment(callback)
+    if not product:
+        return
+    stars = stars_price(product["price"])
+    await bot.send_invoice(
+        chat_id=callback.from_user.id,
+        title=str(product["title"])[:32] or "Товар",
+        description=f"Gold Store: {product['title']}"[:255],
+        payload=f"stars:{product['id']}",
+        currency="XTR",
+        prices=[LabeledPrice(label="Товар", amount=stars)],
+    )
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery):
+    try:
+        product = _active_product(int(query.invoice_payload.split(":")[1]))
+    except (ValueError, IndexError):
+        product = None
+    if not product or product["stock"] <= 0:
+        await query.answer(ok=False,
+                           error_message="Товар закончился.")
+        return
+    await query.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def stars_paid(message: Message):
+    pay = message.successful_payment
+    try:
+        product_id = int(pay.invoice_payload.split(":")[1])
+    except (ValueError, IndexError):
+        log.error("Stars: непонятный payload %s", pay.invoice_payload)
+        return
+    product = _active_product(product_id)
+    amount = product["price"] if product else 0
+    with db() as con:
+        pid = con.execute(
+            "INSERT INTO topups (user_id, tx_id, amount, kind, product_id, "
+            "created_at) VALUES (?, ?, ?, 'purchase', ?, ?)",
+            (message.from_user.id,
+             "stars:" + pay.telegram_payment_charge_id, amount,
+             product_id, datetime.utcnow().isoformat())
+        ).lastrowid
+    credited = await credit_topup(pid)
+    if credited:
+        await notify_credited(credited)
+
+
 @dp.message(Command("button_icon"))
 async def button_icon_cmd(message: Message):
-    """/button_icon баланс | <Premium Emoji>  (или | - чтобы убрать)"""
+    """/button_icon <кнопка> | <Premium Emoji>  (или | - чтобы убрать)"""
     if not is_admin(message.from_user.id):
         return
 
     full = message.text or ""
     body = full.split(None, 1)[1] if len(full.split(None, 1)) > 1 else ""
     name, _, tail = body.partition("|")
-    key = BUTTON_ICON_KEYS.get(name.strip().casefold())
+    key = resolve_button_key(name)
 
     if not key or not tail.strip():
         await message.answer(
-            "Формат:\n/button_icon баланс | Premium Emoji\n"
-            "/button_icon рубли | Premium Emoji\n"
-            "Чтобы убрать иконку: /button_icon баланс | -"
+            "Формат:\n/button_icon купить | Premium Emoji\n"
+            "Убрать иконку: /button_icon купить | -\n"
+            "Список кнопок: /button_icons"
         )
         return
 
@@ -2622,98 +2821,43 @@ async def button_icon_cmd(message: Message):
             "INSERT OR REPLACE INTO button_icons VALUES (?, ?)",
             (key, icon_id)
         )
-    await message.answer("✅ Иконка кнопки сохранена.")
+    await message.answer(
+        f"✅ Иконка для «{BUTTON_LABELS[key]}» сохранена."
+    )
+
+
+@dp.message(Command("button_icons"))
+async def button_icons_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    icons = get_button_icons()
+    lines = [
+        f"{'✅' if k in icons else '▫️'} {k} — {label}"
+        for k, label in BUTTON_LABELS.items()
+    ]
+    await message.answer(
+        "Кнопки, на которые можно поставить Premium Emoji "
+        "(✅ — уже стоит):\n\n" + "\n".join(lines) +
+        "\n\n/button_icon <ключ или название> | <Premium Emoji>"
+    )
 
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy_product(callback: CallbackQuery):
     await callback.answer()
-    if not PAYMENTS_ENABLED:
-        await callback.message.answer(PAYMENT_STUB_TEXT)
-        return
-
     try:
-        product_id = int(callback.data.split(":")[1])
+        product = _active_product(int(callback.data.split(":")[1]))
     except (ValueError, IndexError):
         return
-
-    user = callback.from_user
-
-    with db() as con:
-        product = con.execute("""
-            SELECT * FROM products
-            WHERE id = ? AND active = 1
-        """, (product_id,)).fetchone()
-
-    if product and product["stock"] > 0 and platega_enabled():
-        await show_pay_choice(callback.message, product)
+    if not product:
+        await callback.message.answer("Товар не найден.")
         return
-
-    with db() as con:
-        product = con.execute("""
-            SELECT * FROM products
-            WHERE id = ? AND active = 1
-        """, (product_id,)).fetchone()
-
-        if not product:
-            await callback.message.answer("Товар не найден.")
-            return
-
-        if product["stock"] <= 0:
-            await callback.message.answer(
-                "К сожалению, товара сейчас нет в наличии."
-            )
-            return
-
-        con.execute("""
-            INSERT INTO orders (
-                user_id,
-                username,
-                product_id,
-                total,
-                status,
-                created_at
-            )
-            VALUES (?, ?, ?, ?, 'new', ?)
-        """, (
-            user.id,
-            user.username or "",
-            product_id,
-            product["price"],
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        ))
-
-        order_id = con.execute(
-            "SELECT last_insert_rowid()"
-        ).fetchone()[0]
-
-    await callback.message.answer(
-        f"✅ Заявка №{order_id} создана!\n\n"
-        f"📦 Товар: {product['title']}\n"
-        f"💰 Сумма: {product['price']} ₽\n\n"
-        "Администратор свяжется с тобой."
-    )
-
-    if ADMIN_ID:
-        try:
-            await bot.send_message(
-                ADMIN_ID,
-                f"🛒 Новая заявка №{order_id}\n\n"
-                f"Товар: {product['title']}\n"
-                f"Цена: {product['price']} ₽\n"
-                f"Покупатель: {user.full_name}\n"
-                f"ID: {user.id}\n"
-                f"Username: @{user.username or 'не указан'}",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text=f"✅ Подтвердить №{order_id}",
-                        callback_data=f"confirm_order:{order_id}",
-                        style="success"
-                    )
-                ]])
-            )
-        except Exception as error:
-            log.exception("Не удалось отправить уведомление админу")
+    if product["stock"] <= 0:
+        await callback.message.answer(
+            "К сожалению, товара сейчас нет в наличии."
+        )
+        return
+    await show_pay_choice(callback.message, product)
 
 
 # =========================
@@ -3000,7 +3144,10 @@ async def notify_credited(row):
             )
             await notify_admin_paid_order(
                 row["order_id"], row["title"], row["price"],
-                row["user_id"], "в рублях через Platega"
+                row["user_id"],
+                "USDT" if str(row["tx_id"]).startswith("crypto:")
+                else "Stars" if str(row["tx_id"]).startswith("stars:")
+                else "в рублях через Platega"
             )
             return
         extra = ""
@@ -3066,7 +3213,7 @@ async def topup_check(callback: CallbackQuery):
         await callback.answer("Уже зачислено.", show_alert=True)
         return
 
-    status = await platega_status(row["tx_id"])
+    status = await pay_status(row["tx_id"])
     if status == "CONFIRMED":
         credited = await credit_topup(topup_id)
         await callback.answer()
@@ -3083,11 +3230,19 @@ async def topup_check(callback: CallbackQuery):
         await callback.answer("Оплата ещё не поступила.", show_alert=True)
 
 
+async def pay_status(tx_id):
+    if str(tx_id).startswith("crypto:"):
+        return await crypto_status(tx_id.split(":", 1)[1])
+    if str(tx_id).startswith("stars:"):
+        return None
+    return await platega_status(tx_id)
+
+
 async def topup_poller():
     """Раз в 15 секунд проверяет неоплаченные пополнения в Platega."""
     while True:
         await asyncio.sleep(15)
-        if not platega_enabled():
+        if not (platega_enabled() or CRYPTO_PAY_TOKEN):
             continue
         try:
             since = (datetime.utcnow()
@@ -3101,7 +3256,7 @@ async def topup_poller():
                     "SELECT id, tx_id FROM topups WHERE status = 'pending'"
                 ).fetchall()
             for row in pending:
-                status = await platega_status(row["tx_id"])
+                status = await pay_status(row["tx_id"])
                 if status == "CONFIRMED":
                     credited = await credit_topup(row["id"])
                     if credited:
@@ -3458,6 +3613,7 @@ async def main():
     await notify_pending_states()
 
     log.info("Platega подключена: %s", platega_enabled())
+    log.info("Crypto Pay (USDT) подключен: %s", bool(CRYPTO_PAY_TOKEN))
     poller = asyncio.create_task(topup_poller())
     _background_tasks.add(poller)
 
