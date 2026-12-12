@@ -488,6 +488,11 @@ def migrate_db(con):
             "ALTER TABLE products ADD COLUMN zeto_stock INTEGER NOT NULL "
             "DEFAULT 0"
         )
+    if "zeto_seen" not in pcols:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN zeto_seen INTEGER NOT NULL "
+            "DEFAULT 0"
+        )
     if "delivery_note" not in pcols:
         con.execute("ALTER TABLE products ADD COLUMN delivery_note TEXT")
     con.execute("""
@@ -3764,17 +3769,18 @@ async def zeto_all_products():
             return items
 
 
-async def zeto_sync_stock():
+async def zeto_sync_stock(notify=True):
     """Остаток товаров с привязкой = остаток в Zetocnik."""
     with db() as con:
         linked = con.execute(
-            "SELECT id, zeto_id, stock, zeto_stock, own_items "
+            "SELECT id, zeto_id, stock, zeto_stock, zeto_seen, own_items "
             "FROM products WHERE zeto_id IS NOT NULL"
         ).fetchall()
     if not linked:
         return 0
     remote = {p["id"]: p for p in await zeto_all_products()}
     changed = 0
+    restocked = []
     with db() as con:
         for row in linked:
             p = remote.get(row["zeto_id"])
@@ -3791,12 +3797,24 @@ async def zeto_sync_stock():
                 ).fetchone()[0] if row["own_items"] else 0
             )
             total = stock + own
-            if total != row["stock"] or stock != row["zeto_stock"]:
+            if (total != row["stock"] or stock != row["zeto_stock"]
+                    or not row["zeto_seen"]):
                 con.execute(
-                    "UPDATE products SET stock = ?, zeto_stock = ? "
-                    "WHERE id = ?", (total, stock, row["id"])
+                    "UPDATE products SET stock = ?, zeto_stock = ?, "
+                    "zeto_seen = 1 WHERE id = ?", (total, stock, row["id"])
                 )
                 changed += 1
+            # Рассылка только если уже были синхронизированы раньше.
+            if (notify and row["zeto_seen"] and stock > row["zeto_stock"]):
+                restocked.append((row["id"], stock - row["zeto_stock"]))
+    for pid, qty in restocked:
+        product = _get_active_product(pid)
+        if product and ADMIN_ID:
+            task = asyncio.create_task(
+                broadcast_restock(ADMIN_ID, product, qty)
+            )
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
     return changed
 
 
@@ -4044,14 +4062,14 @@ async def zeto_link_cmd(message: Message):
         return
     with db() as con:
         ok = con.execute(
-            "UPDATE products SET zeto_id = ? WHERE id = ?",
-            (zeto_id, our_id)
+            "UPDATE products SET zeto_id = ?, zeto_seen = 0, zeto_stock = 0 "
+            "WHERE id = ?", (zeto_id, our_id)
         ).rowcount
     if not ok:
         await message.answer("Товар с таким ID не найден.")
         return
     try:
-        await zeto_sync_stock()
+        await zeto_sync_stock(notify=False)
     except Exception as error:
         await message.answer(f"Привязано, но синхронизация не удалась: {error}")
         return
