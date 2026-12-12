@@ -2623,8 +2623,13 @@ def stars_price(price_rub):
     return max(1, int(math.ceil(price_rub / RUB_PER_STAR)))
 
 
-def pay_choice_menu(product):
+def pay_choice_menu(product, admin=False):
     builder = InlineKeyboardBuilder()
+    if admin:
+        builder.button(
+            text="🎁 Бесплатно (админ)",
+            callback_data=f"admin_free:{product['id']}", style="success"
+        )
     builder.button(
         text="💲 Оплата USDT",
         callback_data=f"pay_usdt:{product['id']}", style="primary"
@@ -2646,7 +2651,9 @@ async def show_pay_choice(message, product):
         f"💰 Цена: {product['price']} ₽\n"
         f"⭐ В Stars: {stars_price(product['price'])}\n\n"
         "Выбери способ оплаты:",
-        reply_markup=pay_choice_menu(product)
+        reply_markup=pay_choice_menu(
+            product, admin=is_admin(message.chat.id)
+        )
     )
 
 
@@ -2698,6 +2705,40 @@ async def crypto_status(invoice_id):
         return {"paid": "CONFIRMED", "expired": "CANCELED"}.get(st)
     except Exception:
         return None
+
+
+@dp.callback_query(F.data.startswith("admin_free:"))
+async def admin_free_order(callback: CallbackQuery):
+    """Бесплатный заказ для админа (проверка выдачи)."""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    product = await _product_for_payment(callback)
+    if not product:
+        return
+    with db() as con:
+        took = con.execute(
+            "UPDATE products SET stock = stock - 1 "
+            "WHERE id = ? AND stock > 0", (product["id"],)
+        ).rowcount
+        if not took:
+            await callback.message.answer("Товар закончился.")
+            return
+        order_id = con.execute("""
+            INSERT INTO orders (user_id, username, product_id, total,
+                                status, created_at)
+            VALUES (?, ?, ?, 0, 'new', ?)
+        """, (
+            callback.from_user.id, callback.from_user.username or "",
+            product["id"], datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        )).lastrowid
+    await callback.message.answer(
+        f"🎁 Бесплатный заказ №{order_id}: {product['title']}",
+        reply_markup=back_menu()
+    )
+    if product["zeto_id"]:
+        await zeto_fulfill(order_id)
 
 
 @dp.callback_query(F.data.startswith("pay_usdt:"))
