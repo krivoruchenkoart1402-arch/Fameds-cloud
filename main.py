@@ -473,6 +473,13 @@ def migrate_db(con):
         )
         con.execute("ALTER TABLE topups ADD COLUMN product_id INTEGER")
 
+    pcols = [r["name"] for r in con.execute("PRAGMA table_info(products)")]
+    if "zeto_id" not in pcols:
+        con.execute("ALTER TABLE products ADD COLUMN zeto_id INTEGER")
+    ocols = [r["name"] for r in con.execute("PRAGMA table_info(orders)")]
+    if "zeto_order_id" not in ocols:
+        con.execute("ALTER TABLE orders ADD COLUMN zeto_order_id TEXT")
+
     con.execute("""
         CREATE TABLE IF NOT EXISTS button_icons (
             name TEXT PRIMARY KEY,
@@ -1168,7 +1175,11 @@ ADMIN_COMMANDS_TEXT = (
     "/button_icon <кнопка> | <эмодзи> — Premium Emoji на кнопку "
     "(купить, магазин, профиль, usdt, stars и др.); «-» вместо эмодзи "
     "убирает\n"
-    "/button_icons — список кнопок и где уже стоят иконки"
+    "/button_icons — список кнопок и где уже стоят иконки\n"
+    "/zeto_products — товары и баланс Zetocnik\n"
+    "/zeto_link <наш ID> <ID Zetocnik> — привязать товар "
+    "(остаток и автовыдача)\n"
+    "/zeto_unlink <наш ID> — снять привязку"
 )
 
 
@@ -3163,6 +3174,9 @@ async def notify_credited(row):
                 else "Stars" if str(row["tx_id"]).startswith("stars:")
                 else "в рублях через Platega"
             )
+            task = asyncio.create_task(zeto_fulfill(row["order_id"]))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
             return
         extra = ""
         if row["kind"] == "purchase":
@@ -3284,6 +3298,306 @@ async def topup_poller():
                         )
         except Exception:
             log.exception("Ошибка проверки пополнений")
+
+
+# =========================
+# ПЕРЕПРОДАЖА: ZETOCNIK API
+# =========================
+
+ZETO_API_KEY = os.getenv("ZETOCNIK_API_KEY", "").strip()
+ZETO_BASE_URL = (
+    os.getenv("ZETOCNIK_BASE_URL")
+    or "https://bot-production-7e1c.up.railway.app"
+).rstrip("/")
+ZETO_SYNC_SECONDS = 60
+_zeto_busy = set()
+
+
+def zeto_enabled():
+    return bool(ZETO_API_KEY)
+
+
+async def zeto_request(method, path, json_body=None, params=None):
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=25)
+    ) as http:
+        async with http.request(
+            method, f"{ZETO_BASE_URL}/api/v2{path}",
+            json=json_body, params=params,
+            headers={"x-api-key": ZETO_API_KEY}
+        ) as resp:
+            body = await resp.json(content_type=None)
+            if resp.status >= 400:
+                log.error("Zetocnik %s %s: HTTP %s %s",
+                          method, path, resp.status, body)
+                raise RuntimeError(
+                    f"Zetocnik HTTP {resp.status}: "
+                    f"{str(body)[:300]}"
+                )
+            return body
+
+
+async def zeto_all_products():
+    items, offset = [], 0
+    while True:
+        body = await zeto_request(
+            "GET", "/products", params={"limit": 100, "offset": offset}
+        )
+        batch = body.get("data") or []
+        items.extend(batch)
+        offset += len(batch)
+        total = (body.get("meta") or {}).get("count", len(items))
+        if not batch or offset >= total:
+            return items
+
+
+async def zeto_sync_stock():
+    """Остаток товаров с привязкой = остаток в Zetocnik."""
+    with db() as con:
+        linked = con.execute(
+            "SELECT id, zeto_id, stock FROM products "
+            "WHERE zeto_id IS NOT NULL"
+        ).fetchall()
+    if not linked:
+        return 0
+    remote = {p["id"]: p for p in await zeto_all_products()}
+    changed = 0
+    with db() as con:
+        for row in linked:
+            p = remote.get(row["zeto_id"])
+            if p is None:
+                stock = 0
+            elif int(p.get("min_purchase_quantity") or 1) > 1:
+                stock = 0
+            else:
+                stock = max(0, int(p.get("stock") or 0))
+            if stock != row["stock"]:
+                con.execute(
+                    "UPDATE products SET stock = ? WHERE id = ?",
+                    (stock, row["id"])
+                )
+                changed += 1
+    return changed
+
+
+async def zeto_sync_loop():
+    while True:
+        await asyncio.sleep(ZETO_SYNC_SECONDS)
+        if not zeto_enabled():
+            continue
+        try:
+            await zeto_sync_stock()
+        except Exception:
+            log.exception("Ошибка синхронизации остатков Zetocnik")
+
+
+_DELIVERY_KEYS = ("delivery", "items", "data", "accounts", "codes", "keys",
+                  "content", "text", "value", "message")
+_SKIP_KEYS = ("id", "order_id", "status", "created_at", "product_id",
+              "quantity", "price", "total", "currency")
+
+
+def delivery_to_text(node):
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node.strip()
+    if isinstance(node, (int, float)):
+        return str(node)
+    if isinstance(node, list):
+        parts = [delivery_to_text(x) for x in node]
+        return "\n\n".join(p for p in parts if p)
+    if isinstance(node, dict):
+        parts = []
+        for k in _DELIVERY_KEYS:
+            if k in node:
+                t = delivery_to_text(node[k])
+                if t:
+                    parts.append(t)
+        if parts:
+            return "\n\n".join(parts)
+        rest = {k: v for k, v in node.items() if k not in _SKIP_KEYS}
+        return json.dumps(rest, ensure_ascii=False, indent=1) if rest else ""
+    return str(node)
+
+
+async def zeto_fulfill(order_id):
+    """Покупает товар у Zetocnik с их баланса и отправляет выдачу
+    покупателю. Ровно один раз на заказ."""
+    if order_id in _zeto_busy:
+        return
+    _zeto_busy.add(order_id)
+    try:
+        with db() as con:
+            row = con.execute(
+                "SELECT o.user_id, o.status, o.zeto_order_id, p.title, "
+                "p.zeto_id, p.id AS pid FROM orders o "
+                "JOIN products p ON p.id = o.product_id WHERE o.id = ?",
+                (order_id,)
+            ).fetchone()
+            if not row or not row["zeto_id"] or not zeto_enabled():
+                return
+            claimed = con.execute(
+                "UPDATE orders SET zeto_order_id = 'pending' "
+                "WHERE id = ? AND zeto_order_id IS NULL", (order_id,)
+            ).rowcount
+        if not claimed:
+            return
+
+        try:
+            body = await zeto_request("POST", "/orders", json_body={
+                "items": [{"product_id": row["zeto_id"], "quantity": 1}],
+                "payment_method": "wallet",
+            })
+            data = body.get("data") or {}
+            zid = data.get("id") or data.get("order_id")
+            if zid is None:
+                raise RuntimeError(f"нет id заказа в ответе: {str(body)[:300]}")
+            with db() as con:
+                con.execute(
+                    "UPDATE orders SET zeto_order_id = ? WHERE id = ?",
+                    (str(zid), order_id)
+                )
+
+            text = delivery_to_text(data.get("delivery"))
+            for _ in range(6):
+                if text:
+                    break
+                d = await zeto_request("GET", f"/orders/{zid}/delivery")
+                text = delivery_to_text(d.get("data"))
+                if not text:
+                    await asyncio.sleep(3)
+            if not text:
+                raise RuntimeError("выдача пустая")
+        except Exception as error:
+            log.exception("Zetocnik: заказ %s не выполнен", order_id)
+            with db() as con:
+                con.execute(
+                    "UPDATE orders SET zeto_order_id = NULL WHERE id = ? "
+                    "AND zeto_order_id = 'pending'", (order_id,)
+                )
+            try:
+                await bot.send_message(
+                    row["user_id"],
+                    f"⏳ Заказ №{order_id}: выдача задерживается. "
+                    "Администратор выдаст товар вручную."
+                )
+            except Exception:
+                pass
+            if ADMIN_ID:
+                try:
+                    await bot.send_message(
+                        ADMIN_ID,
+                        f"⚠️ Автовыдача заказа №{order_id} "
+                        f"({row['title']}) не удалась: {error}\n"
+                        "Выдай вручную (проверь баланс Zetocnik)."
+                    )
+                except Exception:
+                    pass
+            return
+
+        for chunk, _e in split_with_entities(text, [], 4000):
+            await bot.send_message(
+                row["user_id"],
+                f"📦 Заказ №{order_id}: {row['title']}\n\n{chunk}"
+                if chunk == text else chunk
+            )
+        with db() as con:
+            changed = con.execute(
+                "UPDATE orders SET status = 'confirmed' "
+                "WHERE id = ? AND status = 'new'", (order_id,)
+            ).rowcount
+            if changed:
+                con.execute(
+                    "UPDATE products SET sold = sold + 1 WHERE id = ?",
+                    (row["pid"],)
+                )
+        if ADMIN_ID:
+            try:
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"✅ Заказ №{order_id} выдан автоматически "
+                    f"(Zetocnik №{zid})."
+                )
+            except Exception:
+                pass
+    finally:
+        _zeto_busy.discard(order_id)
+
+
+@dp.message(Command("zeto_products"))
+async def zeto_products_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    if not zeto_enabled():
+        await message.answer("Не задан ZETOCNIK_API_KEY.")
+        return
+    try:
+        items = await zeto_all_products()
+        me = await zeto_request("GET", "/wallet/balance")
+    except Exception as error:
+        await message.answer(f"⚠️ Ошибка API Zetocnik: {error}")
+        return
+    bal = (me.get("data") or {})
+    lines = [
+        f"{'🟢' if p.get('stock', 0) > 0 else '🔴'} {p['id']} — "
+        f"{p['title']} — {p['price']} {p.get('currency', '')} "
+        f"(в наличии: {p.get('stock', 0)})"
+        for p in items
+    ]
+    text = (f"Баланс Zetocnik: {bal.get('balance')} {bal.get('currency')}"
+            "\n\n" + "\n".join(lines) +
+            "\n\nПривязать: /zeto_link <наш ID товара> <ID Zetocnik>")
+    for chunk, _e in split_with_entities(text, [], 4000):
+        await message.answer(chunk)
+
+
+@dp.message(Command("zeto_link"))
+async def zeto_link_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split()
+    try:
+        our_id, zeto_id = int(parts[1]), int(parts[2])
+    except (ValueError, IndexError):
+        await message.answer(
+            "Формат: /zeto_link <наш ID товара> <ID в Zetocnik>\n"
+            "Отвязать: /zeto_unlink <наш ID товара>\n"
+            "Список: /zeto_products"
+        )
+        return
+    with db() as con:
+        ok = con.execute(
+            "UPDATE products SET zeto_id = ? WHERE id = ?",
+            (zeto_id, our_id)
+        ).rowcount
+    if not ok:
+        await message.answer("Товар с таким ID не найден.")
+        return
+    try:
+        await zeto_sync_stock()
+    except Exception as error:
+        await message.answer(f"Привязано, но синхронизация не удалась: {error}")
+        return
+    await message.answer(
+        f"✅ Товар {our_id} привязан к Zetocnik {zeto_id}. "
+        "Остаток синхронизирован, дальше обновляется раз в минуту."
+    )
+
+
+@dp.message(Command("zeto_unlink"))
+async def zeto_unlink_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        our_id = int((message.text or "").split()[1])
+    except (ValueError, IndexError):
+        await message.answer("Формат: /zeto_unlink <наш ID товара>")
+        return
+    with db() as con:
+        con.execute("UPDATE products SET zeto_id = NULL WHERE id = ?",
+                    (our_id,))
+    await message.answer("✅ Привязка снята, выдача снова ручная.")
 
 
 # =========================
@@ -3630,6 +3944,9 @@ async def main():
     log.info("Crypto Pay (USDT) подключен: %s", bool(CRYPTO_PAY_TOKEN))
     poller = asyncio.create_task(topup_poller())
     _background_tasks.add(poller)
+    log.info("Zetocnik API подключен: %s", zeto_enabled())
+    zsync = asyncio.create_task(zeto_sync_loop())
+    _background_tasks.add(zsync)
 
     try:
         await dp.start_polling(bot)
