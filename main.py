@@ -1041,7 +1041,7 @@ def products_menu(products, category, use_icons=True):
         builder.button(
             text=f"{title} — {product['price']} ₽",
             callback_data=f"product:{product['id']}",
-            style="primary",
+            style="success" if product["stock"] > 0 else "danger",
             **_icon_kwargs(icon_id, use_icons)
         )
 
