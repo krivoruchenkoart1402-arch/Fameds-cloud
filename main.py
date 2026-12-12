@@ -483,6 +483,11 @@ def migrate_db(con):
             "ALTER TABLE products ADD COLUMN own_items INTEGER NOT NULL "
             "DEFAULT 0"
         )
+    if "zeto_stock" not in pcols:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN zeto_stock INTEGER NOT NULL "
+            "DEFAULT 0"
+        )
     if "delivery_note" not in pcols:
         con.execute("ALTER TABLE products ADD COLUMN delivery_note TEXT")
     con.execute("""
@@ -3432,7 +3437,10 @@ def _sync_own_stock(con, product_id):
         "SELECT COUNT(*) FROM product_items "
         "WHERE product_id = ? AND sold_order_id IS NULL", (product_id,)
     ).fetchone()[0]
-    con.execute("UPDATE products SET stock = ? WHERE id = ?", (n, product_id))
+    con.execute(
+        "UPDATE products SET stock = ? + CASE WHEN zeto_id IS NOT NULL "
+        "THEN zeto_stock ELSE 0 END WHERE id = ?", (n, product_id)
+    )
     return n
 
 
@@ -3440,16 +3448,19 @@ async def fulfill_order(order_id):
     """Автовыдача: Zetocnik для привязанных товаров, иначе свои данные."""
     with db() as con:
         row = con.execute(
-            "SELECT p.zeto_id, p.own_items FROM orders o "
+            "SELECT p.zeto_id, p.own_items, p.id AS product_id FROM orders o "
             "JOIN products p ON p.id = o.product_id WHERE o.id = ?",
             (order_id,)
         ).fetchone()
     if not row:
         return
-    if row["zeto_id"]:
-        await zeto_fulfill(order_id)
+    own_left = own_stock_count(row["product_id"]) if row["own_items"] else 0
+    if own_left > 0:
+        await own_fulfill(order_id)        # сначала свои готовые данные
+    elif row["zeto_id"]:
+        await zeto_fulfill(order_id)       # потом Zetocnik
     elif row["own_items"]:
-        await own_fulfill(order_id)
+        await own_fulfill(order_id)        # данные кончились -> ручная выдача
 
 
 async def own_fulfill(order_id):
@@ -3613,12 +3624,6 @@ async def admin_item_add_start(callback: CallbackQuery):
     if not product:
         await callback.message.answer("Товар не найден.")
         return
-    if product["zeto_id"]:
-        await callback.message.answer(
-            "Этот товар привязан к Zetocnik. Сначала /zeto_unlink "
-            f"{product['id']}."
-        )
-        return
     uid = callback.from_user.id
     clear_state(uid)
     set_state(uid, ITEMS, "add", {"id": product["id"]})
@@ -3763,8 +3768,8 @@ async def zeto_sync_stock():
     """Остаток товаров с привязкой = остаток в Zetocnik."""
     with db() as con:
         linked = con.execute(
-            "SELECT id, zeto_id, stock FROM products "
-            "WHERE zeto_id IS NOT NULL"
+            "SELECT id, zeto_id, stock, zeto_stock, own_items "
+            "FROM products WHERE zeto_id IS NOT NULL"
         ).fetchall()
     if not linked:
         return 0
@@ -3779,10 +3784,17 @@ async def zeto_sync_stock():
                 stock = 0
             else:
                 stock = max(0, int(p.get("stock") or 0))
-            if stock != row["stock"]:
+            own = (
                 con.execute(
-                    "UPDATE products SET stock = ? WHERE id = ?",
-                    (stock, row["id"])
+                    "SELECT COUNT(*) FROM product_items WHERE product_id = ? "
+                    "AND sold_order_id IS NULL", (row["id"],)
+                ).fetchone()[0] if row["own_items"] else 0
+            )
+            total = stock + own
+            if total != row["stock"] or stock != row["zeto_stock"]:
+                con.execute(
+                    "UPDATE products SET stock = ?, zeto_stock = ? "
+                    "WHERE id = ?", (total, stock, row["id"])
                 )
                 changed += 1
     return changed
@@ -4137,8 +4149,13 @@ async def zeto_unlink_cmd(message: Message):
         await message.answer("Формат: /zeto_unlink <наш ID товара>")
         return
     with db() as con:
-        con.execute("UPDATE products SET zeto_id = NULL WHERE id = ?",
-                    (our_id,))
+        con.execute(
+            "UPDATE products SET zeto_id = NULL, zeto_stock = 0 "
+            "WHERE id = ?", (our_id,)
+        )
+        if con.execute("SELECT own_items FROM products WHERE id = ?",
+                       (our_id,)).fetchone()["own_items"]:
+            _sync_own_stock(con, our_id)
     await message.answer("✅ Привязка снята, выдача снова ручная.")
 
 
