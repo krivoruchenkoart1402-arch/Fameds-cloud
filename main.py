@@ -2588,9 +2588,9 @@ CRYPTO_PAY_URL = (
     os.getenv("CRYPTO_PAY_URL") or "https://pay.crypt.bot/api"
 ).rstrip("/")
 try:
-    RUB_PER_STAR = float(os.getenv("RUB_PER_STAR", "1.6").replace(",", "."))
+    RUB_PER_STAR = float(os.getenv("RUB_PER_STAR", "1.3").replace(",", "."))
 except ValueError:
-    RUB_PER_STAR = 1.6
+    RUB_PER_STAR = 1.3
 
 
 def stars_price(price_rub):
