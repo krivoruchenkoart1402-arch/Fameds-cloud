@@ -1179,7 +1179,8 @@ ADMIN_COMMANDS_TEXT = (
     "/zeto_products — товары и баланс Zetocnik\n"
     "/zeto_link <наш ID> <ID Zetocnik> — привязать товар "
     "(остаток и автовыдача)\n"
-    "/zeto_unlink <наш ID> — снять привязку"
+    "/zeto_unlink <наш ID> — снять привязку\n"
+    "/zeto_test <наш ID> — тестовый заказ себе без оплаты"
 )
 
 
@@ -3583,6 +3584,41 @@ async def zeto_link_cmd(message: Message):
         f"✅ Товар {our_id} привязан к Zetocnik {zeto_id}. "
         "Остаток синхронизирован, дальше обновляется раз в минуту."
     )
+
+
+@dp.message(Command("zeto_test"))
+async def zeto_test_cmd(message: Message):
+    """Тестовый заказ для админа без оплаты: реально покупает товар
+    у Zetocnik с их баланса и присылает выдачу."""
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        our_id = int((message.text or "").split()[1])
+    except (ValueError, IndexError):
+        await message.answer(
+            "Формат: /zeto_test <наш ID товара>\n"
+            "Заказ без оплаты, но товар реально купится на балансе "
+            "Zetocnik."
+        )
+        return
+    product = _active_product(our_id)
+    if not product or not product["zeto_id"]:
+        await message.answer("Товар не найден или не привязан к Zetocnik.")
+        return
+    with db() as con:
+        order_id = con.execute("""
+            INSERT INTO orders (user_id, username, product_id, total,
+                                status, created_at)
+            VALUES (?, ?, ?, 0, 'new', ?)
+        """, (
+            message.from_user.id, message.from_user.username or "",
+            our_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        )).lastrowid
+    await message.answer(
+        f"🧪 Тестовый заказ №{order_id}: {product['title']}. "
+        "Покупаю у Zetocnik..."
+    )
+    await zeto_fulfill(order_id)
 
 
 @dp.message(Command("zeto_unlink"))
