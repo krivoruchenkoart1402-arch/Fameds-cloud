@@ -7,7 +7,7 @@ import math
 import unicodedata
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
@@ -3524,6 +3524,16 @@ def delivery_items(data):
     return [t] if t else []
 
 
+def to_msk(created_at):
+    """Время заказа (локальное время сервера) -> «ГГГГ-ММ-ДД ЧЧ:ММ:СС» МСК."""
+    try:
+        dt = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S")
+        msk = dt.astimezone().astimezone(timezone(timedelta(hours=3)))
+        return msk.strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return str(created_at)
+
+
 async def send_delivery(user_id, order_id, items):
     """Сообщение «Данные покупки» покупателю."""
     with db() as con:
@@ -3537,7 +3547,7 @@ async def send_delivery(user_id, order_id, items):
         "🔐 <b>Данные покупки</b>\n\n"
         f"Заказ: #{order_id}\n"
         f"Товар: <b>{title}</b> x{len(items)}\n"
-        f"{o['total']} ₽ · {o['created_at']}\n\n"
+        f"{o['total']} ₽ · {to_msk(o['created_at'])} МСК\n\n"
     )
     parts, cur = [], head
     for i, item in enumerate(items, 1):
