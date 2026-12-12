@@ -3,6 +3,7 @@ import aiohttp
 import json
 import logging
 import math
+import unicodedata
 import os
 import sqlite3
 from datetime import datetime, timedelta
@@ -2541,6 +2542,16 @@ def get_button_icons():
         }
 
 
+def strip_emoji(text):
+    """Убирает все обычные эмодзи из текста кнопки (остаётся иконка)."""
+    out = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("So", "Sk", "Me", "Cs")
+        and ch not in "\ufe0f\u200d"
+    )
+    return " ".join(out.split()) or text
+
+
 def apply_button_icons(markup, icons):
     """Возвращает копию клавиатуры с Premium Emoji на кнопках."""
     if not isinstance(markup, InlineKeyboardMarkup) or not icons:
@@ -2552,7 +2563,10 @@ def apply_button_icons(markup, icons):
             key = (btn.callback_data or "").split(":")[0]
             icon = icons.get(key)
             if icon and not getattr(btn, "icon_custom_emoji_id", None):
-                btn = btn.model_copy(update={"icon_custom_emoji_id": icon})
+                btn = btn.model_copy(update={
+                    "icon_custom_emoji_id": icon,
+                    "text": strip_emoji(btn.text),
+                })
             new_row.append(btn)
         rows.append(new_row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
