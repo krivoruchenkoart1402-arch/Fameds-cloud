@@ -102,6 +102,7 @@ PRODUCT = "product"
 DOCUMENT = "document"
 PRODUCT_EDIT = "product_edit"
 RESTOCK = "restock"
+ITEMS = "items"
 EDIT_FIELDS = {
     "title": "название",
     "description": "описание",
@@ -477,6 +478,27 @@ def migrate_db(con):
     pcols = [r["name"] for r in con.execute("PRAGMA table_info(products)")]
     if "zeto_id" not in pcols:
         con.execute("ALTER TABLE products ADD COLUMN zeto_id INTEGER")
+    if "own_items" not in pcols:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN own_items INTEGER NOT NULL "
+            "DEFAULT 0"
+        )
+    if "zeto_stock" not in pcols:
+        con.execute(
+            "ALTER TABLE products ADD COLUMN zeto_stock INTEGER NOT NULL "
+            "DEFAULT 0"
+        )
+    if "delivery_note" not in pcols:
+        con.execute("ALTER TABLE products ADD COLUMN delivery_note TEXT")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS product_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            sold_order_id INTEGER,
+            created_at TEXT NOT NULL
+        )
+    """)
     ocols = [r["name"] for r in con.execute("PRAGMA table_info(orders)")]
     if "zeto_order_id" not in ocols:
         con.execute("ALTER TABLE orders ADD COLUMN zeto_order_id TEXT")
@@ -911,6 +933,13 @@ def admin_menu():
         ],
         [
             InlineKeyboardButton(
+                text="🗂 Готовые данные (автовыдача)",
+                callback_data="admin_items",
+                style="success"
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 text="🆔 ID наших товаров",
                 callback_data="admin_product_ids",
                 style="primary"
@@ -1185,6 +1214,7 @@ ADMIN_COMMANDS_TEXT = (
     "убирает\n"
     "/button_icons — список кнопок и где уже стоят иконки\n"
     "Кнопка «ID наших товаров» в /admin — список ID товаров\n"
+    "Кнопка «Готовые данные» в /admin — свои данные для автовыдачи\n"
     "/zeto_products — товары и баланс Zetocnik\n"
     "/zeto_link <наш ID> <ID Zetocnik> — привязать товар "
     "(остаток и автовыдача)\n"
@@ -2131,6 +2161,9 @@ async def receive_text(message: Message):
     if await process_restock_qty(message):
         return
 
+    if await process_items_text(message):
+        return
+
     # Затем проверяем редактирование документов.
     doc_state = get_state(user_id, DOCUMENT)
 
@@ -2782,8 +2815,8 @@ async def admin_free_order(callback: CallbackQuery):
         f"🎁 Бесплатный заказ №{order_id}: {product['title']}",
         reply_markup=back_menu()
     )
-    if product["zeto_id"]:
-        await zeto_fulfill(order_id)
+    if product["zeto_id"] or product["own_items"]:
+        await fulfill_order(order_id)
 
 
 @dp.callback_query(F.data.startswith("pay_usdt:"))
@@ -3261,7 +3294,7 @@ async def notify_credited(row):
                 else "Stars" if str(row["tx_id"]).startswith("stars:")
                 else "в рублях через Platega"
             )
-            task = asyncio.create_task(zeto_fulfill(row["order_id"]))
+            task = asyncio.create_task(fulfill_order(row["order_id"]))
             _background_tasks.add(task)
             task.add_done_callback(_background_tasks.discard)
             return
@@ -3388,6 +3421,299 @@ async def topup_poller():
 
 
 # =========================
+# СВОИ ГОТОВЫЕ ДАННЫЕ (автовыдача со склада бота)
+# =========================
+
+def own_stock_count(product_id):
+    with db() as con:
+        return con.execute(
+            "SELECT COUNT(*) FROM product_items "
+            "WHERE product_id = ? AND sold_order_id IS NULL", (product_id,)
+        ).fetchone()[0]
+
+
+def _sync_own_stock(con, product_id):
+    n = con.execute(
+        "SELECT COUNT(*) FROM product_items "
+        "WHERE product_id = ? AND sold_order_id IS NULL", (product_id,)
+    ).fetchone()[0]
+    con.execute(
+        "UPDATE products SET stock = ? + CASE WHEN zeto_id IS NOT NULL "
+        "THEN zeto_stock ELSE 0 END WHERE id = ?", (n, product_id)
+    )
+    return n
+
+
+async def fulfill_order(order_id):
+    """Автовыдача: Zetocnik для привязанных товаров, иначе свои данные."""
+    with db() as con:
+        row = con.execute(
+            "SELECT p.zeto_id, p.own_items, p.id AS product_id FROM orders o "
+            "JOIN products p ON p.id = o.product_id WHERE o.id = ?",
+            (order_id,)
+        ).fetchone()
+    if not row:
+        return
+    own_left = own_stock_count(row["product_id"]) if row["own_items"] else 0
+    if own_left > 0:
+        await own_fulfill(order_id)        # сначала свои готовые данные
+    elif row["zeto_id"]:
+        await zeto_fulfill(order_id)       # потом Zetocnik
+    elif row["own_items"]:
+        await own_fulfill(order_id)        # данные кончились -> ручная выдача
+
+
+async def own_fulfill(order_id):
+    with db() as con:
+        o = con.execute(
+            "SELECT o.user_id, o.product_id, p.title FROM orders o "
+            "JOIN products p ON p.id = o.product_id WHERE o.id = ?",
+            (order_id,)
+        ).fetchone()
+        item = None
+        if o:
+            already = con.execute(
+                "SELECT 1 FROM product_items WHERE sold_order_id = ?",
+                (order_id,)
+            ).fetchone()
+            if already:
+                return
+            item = con.execute(
+                "SELECT id, data FROM product_items "
+                "WHERE product_id = ? AND sold_order_id IS NULL "
+                "ORDER BY id LIMIT 1", (o["product_id"],)
+            ).fetchone()
+            if item:
+                con.execute(
+                    "UPDATE product_items SET sold_order_id = ? "
+                    "WHERE id = ? AND sold_order_id IS NULL",
+                    (order_id, item["id"])
+                )
+                _sync_own_stock(con, o["product_id"])
+    if not o:
+        return
+    if not item:
+        try:
+            await bot.send_message(
+                o["user_id"],
+                f"⏳ Заказ №{order_id}: выдача задерживается. "
+                "Администратор выдаст товар вручную."
+            )
+            if ADMIN_ID:
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"⚠️ Заказ №{order_id} ({o['title']}): закончились "
+                    "готовые данные, выдай вручную."
+                )
+        except Exception:
+            log.exception("own_fulfill: уведомление не отправлено")
+        return
+    try:
+        await send_delivery(o["user_id"], order_id, [item["data"]])
+    except Exception:
+        log.exception("own_fulfill: не удалось отправить выдачу")
+        with db() as con:
+            con.execute(
+                "UPDATE product_items SET sold_order_id = NULL "
+                "WHERE id = ?", (item["id"],)
+            )
+            _sync_own_stock(con, o["product_id"])
+        return
+    with db() as con:
+        changed = con.execute(
+            "UPDATE orders SET status = 'confirmed' "
+            "WHERE id = ? AND status = 'new'", (order_id,)
+        ).rowcount
+        if changed:
+            con.execute(
+                "UPDATE products SET sold = sold + 1 WHERE id = ?",
+                (o["product_id"],)
+            )
+    if ADMIN_ID:
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"✅ Заказ №{order_id} ({o['title']}) выдан автоматически "
+                f"из готовых данных. Осталось: "
+                f"{own_stock_count(o['product_id'])}."
+            )
+        except Exception:
+            pass
+
+
+def _items_card(product):
+    note = (product["delivery_note"] or "").strip()
+    return (
+        f"🗂 {product['title']}\n"
+        f"Готовых данных в наличии: {own_stock_count(product['id'])}\n"
+        f"Текст под выдачей: {note if note else '— не задан —'}"
+    )
+
+
+def _items_card_menu(pid):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ Добавить данные",
+                   callback_data=f"admin_itadd:{pid}", style="success")
+    builder.button(text="📝 Текст выдачи",
+                   callback_data=f"admin_itnote:{pid}", style="primary")
+    builder.button(text="⬅️ К списку", callback_data="admin_items",
+                   style="primary")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+@dp.callback_query(F.data == "admin_items")
+async def admin_items(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    with db() as con:
+        products = con.execute(
+            "SELECT id, title, stock, own_items FROM products "
+            "WHERE active = 1 ORDER BY id DESC LIMIT 60"
+        ).fetchall()
+    if not products:
+        await callback.message.answer("Товаров пока нет. Сначала добавь товар.")
+        return
+    builder = InlineKeyboardBuilder()
+    for pr in products:
+        mark = "🗂 " if pr["own_items"] else ""
+        builder.button(
+            text=_short(f"{mark}{pr['title']} · {pr['stock']} шт."),
+            callback_data=f"admin_it:{pr['id']}", style="primary"
+        )
+    builder.button(text="⬅️ Админ-панель", callback_data="admin_back",
+                   style="primary")
+    builder.adjust(1)
+    await callback.message.answer(
+        "🗂 Выбери товар, в который добавить готовые данные "
+        "(аккаунты, ключи). Бот сам выдаст их покупателю после оплаты.",
+        reply_markup=builder.as_markup()
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_it:"))
+async def admin_item_card(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        product = _get_active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+    if not product:
+        await callback.message.answer("Товар не найден.")
+        return
+    await callback.message.answer(
+        _items_card(product), reply_markup=_items_card_menu(product["id"])
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_itadd:"))
+async def admin_item_add_start(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        product = _get_active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+    if not product:
+        await callback.message.answer("Товар не найден.")
+        return
+    uid = callback.from_user.id
+    clear_state(uid)
+    set_state(uid, ITEMS, "add", {"id": product["id"]})
+    await callback.message.answer(
+        f"➕ {product['title']}\n\n"
+        "Отправь данные: одна строка = одна выдача (например, "
+        "login|password|почта). Можно сразу много строк.\n\n"
+        "Для отмены /cancel"
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_itnote:"))
+async def admin_item_note_start(callback: CallbackQuery):
+    if not _admin_only(callback):
+        await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        product = _get_active_product(int(callback.data.split(":")[1]))
+    except (ValueError, IndexError):
+        return
+    if not product:
+        await callback.message.answer("Товар не найден.")
+        return
+    uid = callback.from_user.id
+    clear_state(uid)
+    set_state(uid, ITEMS, "note", {"id": product["id"]})
+    await callback.message.answer(
+        f"📝 {product['title']}\n\n"
+        "Отправь текст, который покупатель увидит под данными "
+        "(инструкция, гарантия, ссылка на поддержку). "
+        "«-» — убрать текст.\n\nДля отмены /cancel"
+    )
+
+
+async def process_items_text(message: Message):
+    user_id = message.from_user.id
+    state = get_state(user_id, ITEMS)
+    if not state:
+        return False
+    pid = (state.get("data") or {}).get("id")
+    if state.get("broken") or not pid:
+        clear_state(user_id, ITEMS)
+        await message.answer("⚠️ Не удалось продолжить. Начни из /admin.")
+        return True
+    product = _get_active_product(pid)
+    if not product:
+        clear_state(user_id, ITEMS)
+        await message.answer("Товар не найден.")
+        return True
+
+    text = (message.text or "").strip()
+    if state["step"] == "note":
+        if len(text) > 1000:
+            await message.answer("⚠️ Максимум 1000 символов.")
+            return True
+        with db() as con:
+            con.execute(
+                "UPDATE products SET delivery_note = ? WHERE id = ?",
+                (None if text == "-" else text, pid)
+            )
+        clear_state(user_id, ITEMS)
+        await message.answer(
+            "✅ Текст выдачи сохранён.",
+            reply_markup=_items_card_menu(pid)
+        )
+        return True
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        await message.answer("⚠️ Отправь хотя бы одну строку с данными.")
+        return True
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with db() as con:
+        con.executemany(
+            "INSERT INTO product_items (product_id, data, created_at) "
+            "VALUES (?, ?, ?)", [(pid, ln, now) for ln in lines]
+        )
+        con.execute("UPDATE products SET own_items = 1 WHERE id = ?", (pid,))
+        total = _sync_own_stock(con, pid)
+    clear_state(user_id, ITEMS)
+    await message.answer(
+        f"✅ Добавлено: {len(lines)}. Теперь в наличии: {total}.\n"
+        "Покупатели получат эти данные автоматически после оплаты.",
+        reply_markup=_items_card_menu(pid)
+    )
+    return True
+
+
+# =========================
 # ПЕРЕПРОДАЖА: ZETOCNIK API
 # =========================
 
@@ -3442,8 +3768,8 @@ async def zeto_sync_stock():
     """Остаток товаров с привязкой = остаток в Zetocnik."""
     with db() as con:
         linked = con.execute(
-            "SELECT id, zeto_id, stock FROM products "
-            "WHERE zeto_id IS NOT NULL"
+            "SELECT id, zeto_id, stock, zeto_stock, own_items "
+            "FROM products WHERE zeto_id IS NOT NULL"
         ).fetchall()
     if not linked:
         return 0
@@ -3458,10 +3784,17 @@ async def zeto_sync_stock():
                 stock = 0
             else:
                 stock = max(0, int(p.get("stock") or 0))
-            if stock != row["stock"]:
+            own = (
                 con.execute(
-                    "UPDATE products SET stock = ? WHERE id = ?",
-                    (stock, row["id"])
+                    "SELECT COUNT(*) FROM product_items WHERE product_id = ? "
+                    "AND sold_order_id IS NULL", (row["id"],)
+                ).fetchone()[0] if row["own_items"] else 0
+            )
+            total = stock + own
+            if total != row["stock"] or stock != row["zeto_stock"]:
+                con.execute(
+                    "UPDATE products SET stock = ?, zeto_stock = ? "
+                    "WHERE id = ?", (total, stock, row["id"])
                 )
                 changed += 1
     return changed
@@ -3538,7 +3871,8 @@ async def send_delivery(user_id, order_id, items):
     """Сообщение «Данные покупки» покупателю."""
     with db() as con:
         o = con.execute(
-            "SELECT o.total, o.created_at, p.title FROM orders o "
+            "SELECT o.total, o.created_at, p.title, p.delivery_note "
+            "FROM orders o "
             "JOIN products p ON p.id = o.product_id WHERE o.id = ?",
             (order_id,)
         ).fetchone()
@@ -3556,6 +3890,9 @@ async def send_delivery(user_id, order_id, items):
             parts.append(cur)
             cur = ""
         cur += line
+    note = (o["delivery_note"] or "").strip()
+    if note:
+        cur += "\n" + html.escape(note)
     parts.append(cur)
     for part in parts:
         await bot.send_message(user_id, part, parse_mode="HTML")
@@ -3812,8 +4149,13 @@ async def zeto_unlink_cmd(message: Message):
         await message.answer("Формат: /zeto_unlink <наш ID товара>")
         return
     with db() as con:
-        con.execute("UPDATE products SET zeto_id = NULL WHERE id = ?",
-                    (our_id,))
+        con.execute(
+            "UPDATE products SET zeto_id = NULL, zeto_stock = 0 "
+            "WHERE id = ?", (our_id,)
+        )
+        if con.execute("SELECT own_items FROM products WHERE id = ?",
+                       (our_id,)).fetchone()["own_items"]:
+            _sync_own_stock(con, our_id)
     await message.answer("✅ Привязка снята, выдача снова ручная.")
 
 
