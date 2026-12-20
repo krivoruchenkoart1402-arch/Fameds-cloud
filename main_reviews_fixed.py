@@ -1157,12 +1157,6 @@ def main_menu():
         ],
         [
             InlineKeyboardButton(
-                text="🆘 Поддержка @fenaco",
-                url="https://t.me/fenaco"
-            )
-        ],
-        [
-            InlineKeyboardButton(
                 text="🛡 Политика конфиденциальности",
                 callback_data="privacy",
                 style="primary"
@@ -3916,7 +3910,6 @@ async def balance(callback: CallbackQuery):
     builder.button(text="⭐ Telegram Stars", callback_data="balance_method:stars", style="success")
     builder.button(text="🏦 СБП", callback_data="balance_sbp", style="success")
     builder.button(text="💵 Рубли через администратора", url="https://t.me/fenaco")
-    builder.button(text="🔄 Проверить пополнение", callback_data="balance_check", style="primary")
     builder.button(text="⬅️ Назад в меню", callback_data="home", style="primary")
     builder.adjust(1)
     await callback.message.answer(
@@ -5971,8 +5964,18 @@ async def help_page(callback: CallbackQuery):
 
     await callback.message.answer(
         "ℹ️ Помощь\n\n"
-        "По вопросам заказов обращайся к администратору магазина.",
-        reply_markup=back_menu()
+        "По вопросам заказов, оплаты и пополнения баланса "
+        "обращайся в поддержку: @fenaco",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="🆘 Написать в поддержку",
+                url="https://t.me/fenaco", style="success"
+            )],
+            [InlineKeyboardButton(
+                text="⬅️ Назад в меню", callback_data="home",
+                style="primary"
+            )],
+        ])
     )
 
 
