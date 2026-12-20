@@ -4599,26 +4599,33 @@ def zeto_retail_price(item):
         return None
 
 
-def zeto_is_restock_event(item):
-    """True только если API явно сообщает о событии пополнения.
+def _zeto_texts(node, out):
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, dict):
+        for v in node.values():
+            _zeto_texts(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _zeto_texts(v, out)
+    return out
 
-    Простое состояние наличия/числовой остаток не считается событием.
+
+def zeto_is_restock_event(item):
+    """True только если в тексте товара Zetocnik есть пометка «пополнение».
+
+    Если там «в наличии» (и нет слова «пополнение») — это не событие.
     """
     if not isinstance(item, dict):
         return False
-    event_keys = (
-        "event", "event_type", "notification", "message", "action",
-        "change_type", "stock_event", "status_text",
-    )
-    values = [item.get(key) for key in event_keys if item.get(key) is not None]
-    text = " ".join(str(value) for value in values).casefold()
-    if "в наличии" in text or "available" in text or "in stock" in text:
-        return False
-    return "пополнение" in text or "пополнен" in text or "restock" in text
+    text = " ".join(_zeto_texts(item, [])).casefold()
+    if "пополнен" in text or "restock" in text:
+        return True
+    return False
 
 
 async def zeto_sync_stock(notify=True):
-    """Синхронизирует остатки. Рассылка — при реальном приросте от 3 шт."""
+    """Синхронизирует остатки. Рассылка — только при приросте и пометке «пополнение» в тексте."""
     with db() as con:
         linked = con.execute(
             "SELECT id, zeto_id, stock, zeto_stock, zeto_seen, own_items, price "
@@ -4661,11 +4668,12 @@ async def zeto_sync_stock(notify=True):
                         "zeto_seen = 1 WHERE id = ?", (total, stock, row["id"])
                     )
                 changed += 1
-            # Рассылаем только при приросте на 3+ единицы.
+            # Рассылаем только при приросте и тексте «пополнение» у товара.
             # Первый запуск синхронизации не считается пополнением.
             # Текстовый статус «В наличии» сам по себе рассылку не запускает.
             stock_increase = stock - row["zeto_stock"]
-            if notify and row["zeto_seen"] and stock_increase >= 3:
+            if (notify and row["zeto_seen"] and stock_increase >= 1
+                    and zeto_is_restock_event(p)):
                 restocked.append((row["id"], stock_increase))
     for pid, qty in restocked:
         product = _get_active_product(pid)
