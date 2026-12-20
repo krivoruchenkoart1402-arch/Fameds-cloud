@@ -642,6 +642,8 @@ def init_db():
 
 
 SUPPORT_CONTACT = "@fenaco"
+RULES_DATE_MARK = "Дата редакции:"
+RULES_DATE = "20.12.2026"
 RULES_CLAUSE_2_1 = (
     "2.1. Сервис предоставляет цифровые товары нематериального характера: "
     "ключи активации (CDK), коды и аккаунты для подписок и цифровых сервисов "
@@ -668,6 +670,10 @@ def apply_document_fixes():
             if SUPPORT_CONTACT not in new:
                 new += (f"\n\nПоддержка: {SUPPORT_CONTACT} "
                         "(https://t.me/fenaco)")
+            new = re.sub(r"@goldsstore_bot", "@goldestore_bot", new,
+                         flags=re.I)
+            if RULES_DATE_MARK not in new:
+                new += f"\n\n{RULES_DATE_MARK} {RULES_DATE}"
             if new != text:
                 con.execute(
                     "UPDATE documents SET content = ? WHERE name = 'rules'",
