@@ -2632,16 +2632,12 @@ async def receive_review(message: Message):
     if not row:
         return
 
-    channel_text = (
-        "⭐ Новый отзыв Gold Store\n\n"
-        f"📦 Товар: {row['product_title']}\n"
-        f"📝 Отзыв:\n{review_text}"
-    )
     try:
-        await bot.send_message(
+        # Пересылаем сообщение покупателя как есть, с указанием автора.
+        await bot.forward_message(
             REVIEW_CHANNEL_ID,
-            channel_text,
-            parse_mode=None
+            from_chat_id=message.chat.id,
+            message_id=message.message_id
         )
     except Exception:
         log.exception("Не удалось опубликовать отзыв: order=%s", row["order_id"])
