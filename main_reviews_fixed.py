@@ -2518,8 +2518,26 @@ async def topup_amount_text(message: Message):
     if not digits.isdigit():
         await message.answer("⚠️ Отправь сумму числом, например 750.")
         return
+    amount = int(digits)
+    st = get_state(message.from_user.id, TOPUP)
+    if st and st.get("step") == "sbp":
+        if amount > SBP_MAX:
+            await message.answer(
+                f"Максимум {SBP_MAX} ₽ за одно пополнение. "
+                "Если нужно больше — пополните несколькими платежами.")
+            return
+        if amount < SBP_MIN:
+            await message.answer(f"Минимум {SBP_MIN} ₽ за одно пополнение.")
+            return
+        if not platega_enabled():
+            clear_state(message.from_user.id, TOPUP)
+            await message.answer(
+                "Оплата через СБП скоро будет доступна. "
+                "Пока пополнить рублями можно через @fenaco.",
+                reply_markup=back_menu())
+            return
     clear_state(message.from_user.id, TOPUP)
-    await start_topup(message, message.from_user, int(digits))
+    await start_topup(message, message.from_user, amount)
 
 
 REVIEW_CHANNEL_ID = "@goldnreviews"
@@ -3917,12 +3935,18 @@ async def balance(callback: CallbackQuery):
     )
 
 
+SBP_MIN, SBP_MAX = 100, 10000
+
+
 @dp.callback_query(F.data == "balance_sbp")
-async def balance_sbp_stub(callback: CallbackQuery):
-    await callback.answer(
-        "Оплата через СБП скоро будет доступна. "
-        "Пока пополнить рублями можно через @fenaco.",
-        show_alert=True
+async def balance_sbp(callback: CallbackQuery):
+    await callback.answer()
+    set_state(callback.from_user.id, TOPUP, "sbp", {})
+    builder = InlineKeyboardBuilder()
+    builder.button(text="💵 Другой способ", callback_data="balance", style="danger")
+    await callback.message.answer(
+        f"🏦 СБП\n\nВведите сумму в рублях (от {SBP_MIN} до {SBP_MAX} ₽) сообщением:",
+        reply_markup=builder.as_markup()
     )
 
 
