@@ -641,6 +641,47 @@ def init_db():
             """, (name, content))
 
 
+SUPPORT_CONTACT = "@fenaco"
+RULES_CLAUSE_2_1 = (
+    "2.1. Сервис предоставляет цифровые товары нематериального характера: "
+    "ключи активации (CDK), коды и аккаунты для подписок и цифровых сервисов "
+    "(в том числе Google One, ChatGPT и аналогичных), а также пополнение "
+    "внутреннего баланса бота для оплаты этих товаров. Каждый товар "
+    "выдаётся в боте автоматически после оплаты; описание, срок действия "
+    "и условия использования указаны в карточке товара."
+)
+
+
+def apply_document_fixes():
+    """Идемпотентно приводит соглашение и политику к актуальному виду."""
+    import re
+    with db() as con:
+        row = con.execute(
+            "SELECT content FROM documents WHERE name = 'rules'"
+        ).fetchone()
+        if row:
+            text = row["content"]
+            new = re.sub(
+                r"2\.1\.\s*Сервис предоставляет цифровые товары и услуги"
+                r".{0,600}?сервисные\s+услуги\.",
+                RULES_CLAUSE_2_1, text, flags=re.S)
+            if SUPPORT_CONTACT not in new:
+                new += (f"\n\nПоддержка: {SUPPORT_CONTACT} "
+                        "(https://t.me/fenaco)")
+            if new != text:
+                con.execute(
+                    "UPDATE documents SET content = ? WHERE name = 'rules'",
+                    (new,))
+        row = con.execute(
+            "SELECT content FROM documents WHERE name = 'privacy'"
+        ).fetchone()
+        if row and SUPPORT_CONTACT not in row["content"]:
+            con.execute(
+                "UPDATE documents SET content = ? WHERE name = 'privacy'",
+                (row["content"] + f"\n\nПоддержка: {SUPPORT_CONTACT} "
+                 "(https://t.me/fenaco)",))
+
+
 def get_document(name):
     with db() as con:
         row = con.execute(
@@ -1112,6 +1153,12 @@ def main_menu():
                 text="ℹ️ Помощь",
                 callback_data="help",
                 style="primary"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🆘 Поддержка @fenaco",
+                url="https://t.me/fenaco"
             )
         ],
         [
@@ -3867,7 +3914,9 @@ async def balance(callback: CallbackQuery):
     builder = InlineKeyboardBuilder()
     builder.button(text="💲 USDT", callback_data="balance_method:usdt", style="success")
     builder.button(text="⭐ Telegram Stars", callback_data="balance_method:stars", style="success")
+    builder.button(text="🏦 СБП", callback_data="balance_sbp", style="success")
     builder.button(text="💵 Рубли через администратора", url="https://t.me/fenaco")
+    builder.button(text="🔄 Проверить пополнение", callback_data="balance_check", style="primary")
     builder.button(text="⬅️ Назад в меню", callback_data="home", style="primary")
     builder.adjust(1)
     await callback.message.answer(
@@ -3877,6 +3926,49 @@ async def balance(callback: CallbackQuery):
         "Для оплаты рублями напиши администратору @fenaco.",
         reply_markup=builder.as_markup()
     )
+
+
+@dp.callback_query(F.data == "balance_sbp")
+async def balance_sbp_stub(callback: CallbackQuery):
+    await callback.answer(
+        "Оплата через СБП скоро будет доступна. "
+        "Пока пополнить рублями можно через @fenaco.",
+        show_alert=True
+    )
+
+
+@dp.callback_query(F.data == "balance_check")
+async def balance_check(callback: CallbackQuery):
+    """Проверяет все незавершённые пополнения пользователя."""
+    with db() as con:
+        rows = con.execute(
+            "SELECT id, tx_id FROM topups WHERE user_id = ? "
+            "AND status = 'pending' AND kind = 'topup' "
+            "ORDER BY id DESC LIMIT 5", (callback.from_user.id,)
+        ).fetchall()
+    credited_any = False
+    for r in rows:
+        try:
+            status = await pay_status(r["tx_id"])
+        except Exception:
+            log.exception("balance_check: не удалось проверить %s", r["id"])
+            continue
+        if status == "CONFIRMED":
+            credited = await credit_topup(r["id"])
+            if credited:
+                credited_any = True
+                await notify_credited(credited)
+    if credited_any:
+        await callback.answer()
+    elif rows:
+        await callback.answer(
+            "Оплата ещё не поступила. Попробуй через минуту.",
+            show_alert=True)
+    else:
+        await callback.answer(
+            f"Незавершённых пополнений нет. Баланс: "
+            f"{get_balance(callback.from_user.id)} ₽",
+            show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("balance_method:"))
@@ -6199,6 +6291,7 @@ async def notify_pending_states():
 async def main():
     acquire_single_instance_lock()
     init_db()
+    apply_document_fixes()
 
     log.info("Gold Store запущен!")
     log.info("DB_PATH=%s", DB_PATH)
