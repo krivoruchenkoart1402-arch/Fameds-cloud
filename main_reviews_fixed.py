@@ -2523,7 +2523,7 @@ async def topup_amount_text(message: Message):
 
 
 REVIEW_CHANNEL_ID = "@goldnreviews"
-REVIEW_BOT_USERNAME = "@goldsstore_bot"
+REVIEW_BOT_USERNAME = "@goldestore_bot"
 
 
 def review_button(order_id):
@@ -2589,7 +2589,7 @@ async def review_start(callback: CallbackQuery):
     await callback.message.answer(
         "✍️ Напиши отзыв одним сообщением.\n\n"
         f"Обязательно добавь в текст {REVIEW_BOT_USERNAME}. "
-        "Например: «Спасибо за покупку! @goldsstore_bot»\n\n"
+        "Например: «Спасибо за покупку! @goldestore_bot»\n\n"
         "После отправки бот разместит отзыв в канале @goldnreviews."
     )
 
