@@ -3316,6 +3316,10 @@ def pay_choice_menu(product, admin=False):
         callback_data=f"pay_usdt:{product['id']}", style="primary"
     )
     builder.button(
+        text="🏦 Оплата СБП",
+        callback_data=f"pay_sbp:{product['id']}", style="primary"
+    )
+    builder.button(
         text="⭐ Оплата Stars",
         callback_data=f"pay_stars:{product['id']}", style="primary"
     )
@@ -3495,6 +3499,61 @@ async def pay_with_usdt(callback: CallbackQuery):
         "(счёт действует 1 час).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💲 Оплатить", url=url)],
+            [InlineKeyboardButton(
+                text="🔄 Проверить оплату",
+                callback_data=f"topup_check:{pid}"
+            )],
+        ])
+    )
+
+
+@dp.callback_query(F.data.startswith("pay_sbp:"))
+async def pay_with_sbp(callback: CallbackQuery):
+    await callback.answer()
+    product = await _product_for_payment(callback)
+    if not product:
+        return
+    product = apply_user_promo(product, callback.from_user.id)
+    if not platega_enabled():
+        await callback.message.answer(
+            "Оплата СБП пока не настроена. Попробуй другой способ.",
+            reply_markup=back_menu()
+        )
+        return
+
+    user = callback.from_user
+    price = int(product["price"])
+    try:
+        tx = await platega_create(
+            user.id, user.username, price,
+            description=f"Gold Store: {product['title']}"[:200],
+            payment_method=2
+        )
+        tx_id = tx["transactionId"]
+        url = tx.get("redirect") or tx["url"]
+    except Exception:
+        log.exception("Не удалось создать платёж СБП")
+        await callback.message.answer(
+            "⚠️ Не удалось создать платёж. Попробуй позже.",
+            reply_markup=back_menu()
+        )
+        return
+
+    with db() as con:
+        pid = con.execute(
+            "INSERT INTO topups (user_id, tx_id, amount, kind, product_id, "
+            "created_at) VALUES (?, ?, ?, 'purchase', ?, ?)",
+            (user.id, tx_id, price, product["id"],
+             datetime.utcnow().isoformat())
+        ).lastrowid
+
+    await callback.message.answer(
+        f"🏦 Оплата СБП: {product['title']}\n"
+        f"Сумма: {price} ₽\n\n"
+        "Нажми «Оплатить». Заказ оформится автоматически после оплаты "
+        "(ссылка действует 15 минут).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🏦 Оплатить СБП", url=url)],
             [InlineKeyboardButton(
                 text="🔄 Проверить оплату",
                 callback_data=f"topup_check:{pid}"
