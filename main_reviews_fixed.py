@@ -487,6 +487,10 @@ def migrate_db(con):
             "ALTER TABLE topups ADD COLUMN kind TEXT NOT NULL DEFAULT 'topup'"
         )
         con.execute("ALTER TABLE topups ADD COLUMN product_id INTEGER")
+    if "order_no" not in [
+        r["name"] for r in con.execute("PRAGMA table_info(topups)")
+    ]:
+        con.execute("ALTER TABLE topups ADD COLUMN order_no INTEGER")
 
     pcols = [r["name"] for r in con.execute("PRAGMA table_info(products)")]
     if "zeto_id" not in pcols:
@@ -3193,9 +3197,11 @@ BUTTON_LABELS = {
     "topup": "Суммы пополнения",
     "topup_custom": "Другая сумма",
     "topup_check": "Проверить оплату",
-    "pay_sbp": "Оплата СБП",
+    "pay_rub": "Оплатить в рублях",
     "balance_buy": "Оплатить с баланса",
     "balance_sbp": "СБП (пополнение)",
+    "balance_card": "Карта (пополнение)",
+    "open_card": "Оплатить картой",
     "balance_method:usdt": "USDT (пополнение)",
     "balance_method:stars": "Telegram Stars (пополнение)",
     "open_sbp": "Оплатить СБП",
@@ -3215,7 +3221,9 @@ BUTTON_LABELS = {
 
 BUTTON_ALIASES = {
     "баланс": "balance", "с баланса": "balance_buy",
-    "pay_balance": "balance_buy", "сбп": "pay_sbp",
+    "pay_balance": "balance_buy", "сбп": "balance_sbp",
+    "карта": "balance_card", "картой": "balance_card",
+    "рубли": "pay_rub", "в рублях": "pay_rub",
     "usdt": "pay_usdt", "ustd": "pay_usdt", "оплата usdt": "pay_usdt",
     "stars": "pay_stars", "звезды": "pay_stars", "звёзды": "pay_stars",
     "оплата stars": "pay_stars",
@@ -3230,6 +3238,8 @@ BUTTON_ALIASES = {
 URL_BUTTON_KEYS = {
     "оплатить сбп": "open_sbp",
     "оплатить usdt": "open_usdt",
+    "оплатить картой": "open_card",
+    "оплатить в рублях": "pay_rub",
     "оплатить": "open_pay",
 }
 
@@ -3241,8 +3251,8 @@ def button_icon_key(btn):
     if data in BUTTON_LABELS:
         return data
     key = data.split(":")[0]
-    # Иконка «СБП» — только на кнопку способа, не на суммы balance_sbp:N.
-    return None if key == "balance_sbp" else key
+    # Иконка способа не ставится на суммы balance_sbp:N / balance_card:N.
+    return None if key in ("balance_sbp", "balance_card") else key
 
 
 def resolve_button_key(name):
@@ -3344,8 +3354,8 @@ def pay_choice_menu(product, admin=False):
         callback_data=f"pay_usdt:{product['id']}", style="primary"
     )
     builder.button(
-        text="🏦 Оплата СБП",
-        callback_data=f"pay_sbp:{product['id']}", style="primary"
+        text="💵 Оплатить в рублях",
+        callback_data=f"pay_rub:{product['id']}", style="primary"
     )
     builder.button(
         text="⭐ Оплата Stars",
@@ -3478,6 +3488,45 @@ async def admin_free_order(callback: CallbackQuery):
         await fulfill_order(order_id)
 
 
+def reserve_order_no(con):
+    """Занимает следующий номер заказа, чтобы показать его в счёте."""
+    updated = con.execute(
+        "UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'orders'"
+    ).rowcount
+    if not updated:
+        con.execute(
+            "INSERT INTO sqlite_sequence (name, seq) "
+            "SELECT 'orders', COALESCE(MAX(id), 0) + 1 FROM orders"
+        )
+    return con.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'orders'"
+    ).fetchone()["seq"]
+
+
+async def send_purchase_invoice(message, user_id, tx_id, product,
+                                pay_text, url):
+    with db() as con:
+        order_no = reserve_order_no(con)
+        pid = con.execute(
+            "INSERT INTO topups (user_id, tx_id, amount, kind, product_id, "
+            "created_at, order_no) VALUES (?, ?, ?, 'purchase', ?, ?, ?)",
+            (user_id, tx_id, product["price"], product["id"],
+             datetime.utcnow().isoformat(), order_no)
+        ).lastrowid
+
+    await message.answer(
+        f"✅ Счёт на {product['price']:.2f} ₽ создан для заказа "
+        f"#{order_no}. После оплаты нажмите «Проверить оплату».",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=pay_text, url=url)],
+            [InlineKeyboardButton(
+                text="🔄 Проверить оплату",
+                callback_data=f"topup_check:{pid}"
+            )],
+        ])
+    )
+
+
 @dp.callback_query(F.data.startswith("pay_usdt:"))
 async def pay_with_usdt(callback: CallbackQuery):
     await callback.answer()
@@ -3512,31 +3561,14 @@ async def pay_with_usdt(callback: CallbackQuery):
         )
         return
 
-    with db() as con:
-        pid = con.execute(
-            "INSERT INTO topups (user_id, tx_id, amount, kind, product_id, "
-            "created_at) VALUES (?, ?, ?, 'purchase', ?, ?)",
-            (user.id, "crypto:" + invoice_id, product["price"],
-             product["id"], datetime.utcnow().isoformat())
-        ).lastrowid
-
-    await callback.message.answer(
-        f"💲 Оплата USDT: {product['title']}\n"
-        f"Сумма: {product['price']} ₽ (в USDT по курсу)\n\n"
-        "Нажми «Оплатить». Заказ оформится автоматически после оплаты "
-        "(счёт действует 1 час).",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💲 Оплатить USDT", url=url)],
-            [InlineKeyboardButton(
-                text="🔄 Проверить оплату",
-                callback_data=f"topup_check:{pid}"
-            )],
-        ])
+    await send_purchase_invoice(
+        callback.message, user.id, "crypto:" + invoice_id, product,
+        "💲 Оплатить USDT", url
     )
 
 
-@dp.callback_query(F.data.startswith("pay_sbp:"))
-async def pay_with_sbp(callback: CallbackQuery):
+@dp.callback_query(F.data.startswith(("pay_rub:", "pay_sbp:")))
+async def pay_with_rubles(callback: CallbackQuery):
     await callback.answer()
     product = await _product_for_payment(callback)
     if not product:
@@ -3544,49 +3576,31 @@ async def pay_with_sbp(callback: CallbackQuery):
     product = apply_user_promo(product, callback.from_user.id)
     if not platega_enabled():
         await callback.message.answer(
-            "Оплата СБП пока не настроена. Попробуй другой способ.",
+            "Оплата в рублях пока не настроена. Попробуй другой способ.",
             reply_markup=back_menu()
         )
         return
 
     user = callback.from_user
-    price = int(product["price"])
     try:
+        # Без payment_method: СБП или карту покупатель выбирает на форме.
         tx = await platega_create(
-            user.id, user.username, price,
-            description=f"Gold Store: {product['title']}"[:200],
-            payment_method=2
+            user.id, user.username, int(product["price"]),
+            description=f"Gold Store: {product['title']}"[:200]
         )
         tx_id = tx["transactionId"]
         url = tx.get("redirect") or tx["url"]
     except Exception:
-        log.exception("Не удалось создать платёж СБП")
+        log.exception("Не удалось создать платёж в рублях")
         await callback.message.answer(
             "⚠️ Не удалось создать платёж. Попробуй позже.",
             reply_markup=back_menu()
         )
         return
 
-    with db() as con:
-        pid = con.execute(
-            "INSERT INTO topups (user_id, tx_id, amount, kind, product_id, "
-            "created_at) VALUES (?, ?, ?, 'purchase', ?, ?)",
-            (user.id, tx_id, price, product["id"],
-             datetime.utcnow().isoformat())
-        ).lastrowid
-
-    await callback.message.answer(
-        f"🏦 Оплата СБП: {product['title']}\n"
-        f"Сумма: {price} ₽\n\n"
-        "Нажми «Оплатить». Заказ оформится автоматически после оплаты "
-        "(ссылка действует 15 минут).",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🏦 Оплатить СБП", url=url)],
-            [InlineKeyboardButton(
-                text="🔄 Проверить оплату",
-                callback_data=f"topup_check:{pid}"
-            )],
-        ])
+    await send_purchase_invoice(
+        callback.message, user.id, tx_id, product,
+        "💵 Оплатить в рублях", url
     )
 
 
@@ -3933,6 +3947,7 @@ TOPUP_MIN, TOPUP_MAX = 50, 50000
 TOPUP_AMOUNTS = (100, 300, 500, 1000)
 TOPUP_TTL_HOURS = 2
 TOPUP = "topup"
+PLATEGA_SBP, PLATEGA_CARD = 2, 11  # коды paymentMethod
 
 
 def platega_enabled():
@@ -3960,13 +3975,17 @@ async def platega_create(user_id, username, amount, description=None,
             "user_email": f"{user_id}@telegram.org",
         },
     }
+    # /v2 даёт форму с выбором способа; заданный способ принимает только
+    # /transaction/process.
+    path = "/v2/transaction/process"
     if payment_method:
         payload["paymentMethod"] = payment_method
+        path = "/transaction/process"
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=20)
     ) as http:
         async with http.post(
-            f"{PLATEGA_BASE_URL}/v2/transaction/process",
+            f"{PLATEGA_BASE_URL}{path}",
             json=payload, headers=_platega_headers()
         ) as resp:
             body = await resp.json(content_type=None)
@@ -4019,6 +4038,7 @@ async def balance(callback: CallbackQuery):
     builder.button(text="💲 USDT", callback_data="balance_method:usdt", style="success")
     builder.button(text="⭐ Telegram Stars", callback_data="balance_method:stars", style="success")
     builder.button(text="🏦 СБП", callback_data="balance_sbp", style="success")
+    builder.button(text="💳 Банковская карта", callback_data="balance_card", style="success")
     builder.button(text="💵 Рубли через администратора", url="https://t.me/fenaco")
     builder.button(text="⬅️ Назад в меню", callback_data="home", style="primary")
     builder.adjust(1)
@@ -4062,6 +4082,36 @@ async def balance_topup_sbp(callback: CallbackQuery):
         return
     await start_topup(callback.message, callback.from_user, amount,
                       payment_method=2, title="СБП")
+
+
+@dp.callback_query(F.data == "balance_card")
+async def balance_card_menu(callback: CallbackQuery):
+    await callback.answer()
+    if not platega_enabled():
+        await callback.message.answer(
+            "⚠️ Оплата картой пока не настроена. "
+            "Пополнить рублями можно через @fenaco.",
+            reply_markup=back_menu()
+        )
+        return
+    await callback.message.answer(
+        "💳 Пополнение картой\n\nВыбери сумму пополнения:",
+        reply_markup=topup_amounts_menu("card")
+    )
+
+
+@dp.callback_query(F.data.startswith("balance_card:"))
+async def balance_topup_card(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        amount = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return
+    if amount not in TOPUP_AMOUNTS:
+        await callback.message.answer("⚠️ Недопустимая сумма.")
+        return
+    await start_topup(callback.message, callback.from_user, amount,
+                      payment_method=PLATEGA_CARD, title="карту")
 
 
 @dp.callback_query(F.data == "balance_check")
@@ -4211,8 +4261,9 @@ async def start_topup(message, user, amount, payment_method=None, title=None):
         "после оплаты (ссылка действует 15 минут).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(
-                text="🏦 Оплатить СБП" if payment_method == 2
-                else "💳 Оплатить",
+                text={PLATEGA_SBP: "🏦 Оплатить СБП",
+                      PLATEGA_CARD: "💳 Оплатить картой"}.get(
+                          payment_method, "💳 Оплатить"),
                 url=url
             )],
             [InlineKeyboardButton(
@@ -4286,11 +4337,11 @@ async def credit_topup(topup_id):
                     (row["user_id"],)
                 ).fetchone()
                 result["order_id"] = con.execute("""
-                    INSERT INTO orders (user_id, username, product_id,
+                    INSERT INTO orders (id, user_id, username, product_id,
                                         total, status, created_at)
-                    VALUES (?, ?, ?, ?, 'new', ?)
+                    VALUES (?, ?, ?, ?, ?, 'new', ?)
                 """, (
-                    row["user_id"], (uname["username"] if uname else "") or "",
+                    row["order_no"], row["user_id"], (uname["username"] if uname else "") or "",
                     row["product_id"], row["amount"],
                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 )).lastrowid
