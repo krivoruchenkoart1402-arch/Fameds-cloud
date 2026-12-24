@@ -3193,6 +3193,14 @@ BUTTON_LABELS = {
     "topup": "Суммы пополнения",
     "topup_custom": "Другая сумма",
     "topup_check": "Проверить оплату",
+    "pay_sbp": "Оплата СБП",
+    "balance_buy": "Оплатить с баланса",
+    "balance_sbp": "СБП (пополнение)",
+    "balance_method:usdt": "USDT (пополнение)",
+    "balance_method:stars": "Telegram Stars (пополнение)",
+    "open_sbp": "Оплатить СБП",
+    "open_usdt": "Оплатить USDT",
+    "open_pay": "Оплатить",
     "confirm_order": "Подтвердить заказ",
     "admin_edit": "Изменить политику / соглашение",
     "admin_add_product": "Добавить товар",
@@ -3206,7 +3214,8 @@ BUTTON_LABELS = {
 }
 
 BUTTON_ALIASES = {
-    "баланс": "balance", "с баланса": "balance", "pay_balance": "balance",
+    "баланс": "balance", "с баланса": "balance_buy",
+    "pay_balance": "balance_buy", "сбп": "pay_sbp",
     "usdt": "pay_usdt", "ustd": "pay_usdt", "оплата usdt": "pay_usdt",
     "stars": "pay_stars", "звезды": "pay_stars", "звёзды": "pay_stars",
     "оплата stars": "pay_stars",
@@ -3217,8 +3226,27 @@ BUTTON_ALIASES = {
 }
 
 
+# Кнопки-ссылки не имеют callback_data: узнаём их по тексту.
+URL_BUTTON_KEYS = {
+    "оплатить сбп": "open_sbp",
+    "оплатить usdt": "open_usdt",
+    "оплатить": "open_pay",
+}
+
+
+def button_icon_key(btn):
+    if btn.url:
+        return URL_BUTTON_KEYS.get(strip_emoji(btn.text).casefold())
+    data = btn.callback_data or ""
+    if data in BUTTON_LABELS:
+        return data
+    key = data.split(":")[0]
+    # Иконка «СБП» — только на кнопку способа, не на суммы balance_sbp:N.
+    return None if key == "balance_sbp" else key
+
+
 def resolve_button_key(name):
-    name = (name or "").strip().casefold()
+    name = strip_emoji((name or "").strip()).casefold()
     if name in BUTTON_ALIASES:
         return BUTTON_ALIASES[name]
     for key, label in BUTTON_LABELS.items():
@@ -3253,7 +3281,7 @@ def apply_button_icons(markup, icons):
     for row in markup.inline_keyboard:
         new_row = []
         for btn in row:
-            key = (btn.callback_data or "").split(":")[0]
+            key = button_icon_key(btn)
             icon = icons.get(key)
             if icon and not getattr(btn, "icon_custom_emoji_id", None):
                 btn = btn.model_copy(update={
@@ -3498,7 +3526,7 @@ async def pay_with_usdt(callback: CallbackQuery):
         "Нажми «Оплатить». Заказ оформится автоматически после оплаты "
         "(счёт действует 1 час).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💲 Оплатить", url=url)],
+            [InlineKeyboardButton(text="💲 Оплатить USDT", url=url)],
             [InlineKeyboardButton(
                 text="🔄 Проверить оплату",
                 callback_data=f"topup_check:{pid}"
@@ -4182,7 +4210,11 @@ async def start_topup(message, user, amount, payment_method=None, title=None):
         "Нажми «Оплатить». Баланс пополнится автоматически "
         "после оплаты (ссылка действует 15 минут).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Оплатить", url=url)],
+            [InlineKeyboardButton(
+                text="🏦 Оплатить СБП" if payment_method == 2
+                else "💳 Оплатить",
+                url=url
+            )],
             [InlineKeyboardButton(
                 text="🔄 Проверить оплату",
                 callback_data=f"topup_check:{topup_id}"
