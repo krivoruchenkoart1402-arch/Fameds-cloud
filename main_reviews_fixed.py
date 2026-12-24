@@ -3860,7 +3860,8 @@ def _platega_headers():
     }
 
 
-async def platega_create(user_id, username, amount, description=None):
+async def platega_create(user_id, username, amount, description=None,
+                         payment_method=None):
     payload = {
         "paymentDetails": {"amount": amount, "currency": "RUB"},
         "description": description
@@ -3872,6 +3873,8 @@ async def platega_create(user_id, username, amount, description=None):
             "user_email": f"{user_id}@telegram.org",
         },
     }
+    if payment_method:
+        payload["paymentMethod"] = payment_method
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=20)
     ) as http:
@@ -3945,15 +3948,33 @@ SBP_MIN, SBP_MAX = 100, 10000
 
 
 @dp.callback_query(F.data == "balance_sbp")
-async def balance_sbp(callback: CallbackQuery):
+async def balance_sbp_menu(callback: CallbackQuery):
     await callback.answer()
-    set_state(callback.from_user.id, TOPUP, "sbp", {})
-    builder = InlineKeyboardBuilder()
-    builder.button(text="💵 Другой способ", callback_data="balance", style="danger")
+    if not platega_enabled():
+        await callback.message.answer(
+            "⚠️ Оплата через СБП пока не настроена. "
+            "Пополнить рублями можно через @fenaco.",
+            reply_markup=back_menu()
+        )
+        return
     await callback.message.answer(
-        f"🏦 СБП\n\nВведите сумму в рублях (от {SBP_MIN} до {SBP_MAX} ₽) сообщением:",
-        reply_markup=builder.as_markup()
+        "🏦 Пополнение через СБП\n\nВыбери сумму пополнения:",
+        reply_markup=topup_amounts_menu("sbp")
     )
+
+
+@dp.callback_query(F.data.startswith("balance_sbp:"))
+async def balance_topup_sbp(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        amount = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return
+    if amount not in TOPUP_AMOUNTS:
+        await callback.message.answer("⚠️ Недопустимая сумма.")
+        return
+    await start_topup(callback.message, callback.from_user, amount,
+                      payment_method=2, title="СБП")
 
 
 @dp.callback_query(F.data == "balance_check")
@@ -3994,7 +4015,7 @@ async def balance_check(callback: CallbackQuery):
 async def balance_choose_method(callback: CallbackQuery):
     await callback.answer()
     method = callback.data.split(":", 1)[1]
-    if method not in ("usdt", "stars"):
+    if method not in ("usdt", "stars", "sbp"):
         return
     if method == "usdt" and not CRYPTO_PAY_TOKEN:
         await callback.message.answer("⚠️ Оплата USDT пока не настроена.", reply_markup=back_menu())
@@ -4067,7 +4088,7 @@ async def balance_topup_stars(callback: CallbackQuery):
     )
 
 
-async def start_topup(message, user, amount):
+async def start_topup(message, user, amount, payment_method=None, title=None):
     if not platega_enabled():
         await message.answer("Платёжная система не подключена.")
         return
@@ -4078,8 +4099,10 @@ async def start_topup(message, user, amount):
         return
 
     try:
-        tx = await platega_create(user.id, user.username, amount)
-        tx_id, url = tx["transactionId"], tx["url"]
+        tx = await platega_create(user.id, user.username, amount,
+                                  payment_method=payment_method)
+        tx_id = tx["transactionId"]
+        url = tx.get("redirect") or tx["url"]
     except Exception:
         log.exception("Не удалось создать платёж Platega")
         await message.answer(
@@ -4096,7 +4119,7 @@ async def start_topup(message, user, amount):
         ).lastrowid
 
     await message.answer(
-        f"💳 Пополнение на {amount} ₽\n\n"
+        f"💳 Пополнение на {amount} ₽" + (f" через {title}" if title else "") + "\n\n"
         "Нажми «Оплатить». Баланс пополнится автоматически "
         "после оплаты (ссылка действует 15 минут).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
