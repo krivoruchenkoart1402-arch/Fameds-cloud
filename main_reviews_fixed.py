@@ -3196,6 +3196,9 @@ BUTTON_LABELS = {
     "pay_sbp": "Оплата СБП",
     "balance_buy": "Оплатить с баланса",
     "balance_sbp": "СБП (пополнение)",
+    "pay_card": "Оплата картой",
+    "balance_card": "Карта (пополнение)",
+    "open_card": "Оплатить картой",
     "balance_method:usdt": "USDT (пополнение)",
     "balance_method:stars": "Telegram Stars (пополнение)",
     "open_sbp": "Оплатить СБП",
@@ -3216,6 +3219,7 @@ BUTTON_LABELS = {
 BUTTON_ALIASES = {
     "баланс": "balance", "с баланса": "balance_buy",
     "pay_balance": "balance_buy", "сбп": "pay_sbp",
+    "карта": "pay_card", "картой": "pay_card",
     "usdt": "pay_usdt", "ustd": "pay_usdt", "оплата usdt": "pay_usdt",
     "stars": "pay_stars", "звезды": "pay_stars", "звёзды": "pay_stars",
     "оплата stars": "pay_stars",
@@ -3230,6 +3234,7 @@ BUTTON_ALIASES = {
 URL_BUTTON_KEYS = {
     "оплатить сбп": "open_sbp",
     "оплатить usdt": "open_usdt",
+    "оплатить картой": "open_card",
     "оплатить": "open_pay",
 }
 
@@ -3241,8 +3246,8 @@ def button_icon_key(btn):
     if data in BUTTON_LABELS:
         return data
     key = data.split(":")[0]
-    # Иконка «СБП» — только на кнопку способа, не на суммы balance_sbp:N.
-    return None if key == "balance_sbp" else key
+    # Иконка способа не ставится на суммы balance_sbp:N / balance_card:N.
+    return None if key in ("balance_sbp", "balance_card") else key
 
 
 def resolve_button_key(name):
@@ -3346,6 +3351,10 @@ def pay_choice_menu(product, admin=False):
     builder.button(
         text="🏦 Оплата СБП",
         callback_data=f"pay_sbp:{product['id']}", style="primary"
+    )
+    builder.button(
+        text="💳 Оплата картой",
+        callback_data=f"pay_card:{product['id']}", style="primary"
     )
     builder.button(
         text="⭐ Оплата Stars",
@@ -3535,16 +3544,18 @@ async def pay_with_usdt(callback: CallbackQuery):
     )
 
 
-@dp.callback_query(F.data.startswith("pay_sbp:"))
-async def pay_with_sbp(callback: CallbackQuery):
+@dp.callback_query(F.data.startswith(("pay_sbp:", "pay_card:")))
+async def pay_with_platega(callback: CallbackQuery):
     await callback.answer()
+    card = callback.data.startswith("pay_card:")
+    name, icon = ("картой", "💳") if card else ("СБП", "🏦")
     product = await _product_for_payment(callback)
     if not product:
         return
     product = apply_user_promo(product, callback.from_user.id)
     if not platega_enabled():
         await callback.message.answer(
-            "Оплата СБП пока не настроена. Попробуй другой способ.",
+            f"Оплата {name} пока не настроена. Попробуй другой способ.",
             reply_markup=back_menu()
         )
         return
@@ -3555,12 +3566,12 @@ async def pay_with_sbp(callback: CallbackQuery):
         tx = await platega_create(
             user.id, user.username, price,
             description=f"Gold Store: {product['title']}"[:200],
-            payment_method=2
+            payment_method=PLATEGA_CARD if card else PLATEGA_SBP
         )
         tx_id = tx["transactionId"]
         url = tx.get("redirect") or tx["url"]
     except Exception:
-        log.exception("Не удалось создать платёж СБП")
+        log.exception("Не удалось создать платёж %s", name)
         await callback.message.answer(
             "⚠️ Не удалось создать платёж. Попробуй позже.",
             reply_markup=back_menu()
@@ -3576,12 +3587,12 @@ async def pay_with_sbp(callback: CallbackQuery):
         ).lastrowid
 
     await callback.message.answer(
-        f"🏦 Оплата СБП: {product['title']}\n"
+        f"{icon} Оплата {name}: {product['title']}\n"
         f"Сумма: {price} ₽\n\n"
         "Нажми «Оплатить». Заказ оформится автоматически после оплаты "
         "(ссылка действует 15 минут).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🏦 Оплатить СБП", url=url)],
+            [InlineKeyboardButton(text=f"{icon} Оплатить {name}", url=url)],
             [InlineKeyboardButton(
                 text="🔄 Проверить оплату",
                 callback_data=f"topup_check:{pid}"
@@ -3933,6 +3944,7 @@ TOPUP_MIN, TOPUP_MAX = 50, 50000
 TOPUP_AMOUNTS = (100, 300, 500, 1000)
 TOPUP_TTL_HOURS = 2
 TOPUP = "topup"
+PLATEGA_SBP, PLATEGA_CARD = 2, 11  # коды paymentMethod
 
 
 def platega_enabled():
@@ -3960,13 +3972,17 @@ async def platega_create(user_id, username, amount, description=None,
             "user_email": f"{user_id}@telegram.org",
         },
     }
+    # /v2 даёт форму с выбором способа; заданный способ принимает только
+    # /transaction/process.
+    path = "/v2/transaction/process"
     if payment_method:
         payload["paymentMethod"] = payment_method
+        path = "/transaction/process"
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=20)
     ) as http:
         async with http.post(
-            f"{PLATEGA_BASE_URL}/v2/transaction/process",
+            f"{PLATEGA_BASE_URL}{path}",
             json=payload, headers=_platega_headers()
         ) as resp:
             body = await resp.json(content_type=None)
@@ -4019,6 +4035,7 @@ async def balance(callback: CallbackQuery):
     builder.button(text="💲 USDT", callback_data="balance_method:usdt", style="success")
     builder.button(text="⭐ Telegram Stars", callback_data="balance_method:stars", style="success")
     builder.button(text="🏦 СБП", callback_data="balance_sbp", style="success")
+    builder.button(text="💳 Банковская карта", callback_data="balance_card", style="success")
     builder.button(text="💵 Рубли через администратора", url="https://t.me/fenaco")
     builder.button(text="⬅️ Назад в меню", callback_data="home", style="primary")
     builder.adjust(1)
@@ -4062,6 +4079,36 @@ async def balance_topup_sbp(callback: CallbackQuery):
         return
     await start_topup(callback.message, callback.from_user, amount,
                       payment_method=2, title="СБП")
+
+
+@dp.callback_query(F.data == "balance_card")
+async def balance_card_menu(callback: CallbackQuery):
+    await callback.answer()
+    if not platega_enabled():
+        await callback.message.answer(
+            "⚠️ Оплата картой пока не настроена. "
+            "Пополнить рублями можно через @fenaco.",
+            reply_markup=back_menu()
+        )
+        return
+    await callback.message.answer(
+        "💳 Пополнение картой\n\nВыбери сумму пополнения:",
+        reply_markup=topup_amounts_menu("card")
+    )
+
+
+@dp.callback_query(F.data.startswith("balance_card:"))
+async def balance_topup_card(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        amount = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return
+    if amount not in TOPUP_AMOUNTS:
+        await callback.message.answer("⚠️ Недопустимая сумма.")
+        return
+    await start_topup(callback.message, callback.from_user, amount,
+                      payment_method=PLATEGA_CARD, title="карту")
 
 
 @dp.callback_query(F.data == "balance_check")
@@ -4211,8 +4258,9 @@ async def start_topup(message, user, amount, payment_method=None, title=None):
         "после оплаты (ссылка действует 15 минут).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(
-                text="🏦 Оплатить СБП" if payment_method == 2
-                else "💳 Оплатить",
+                text={PLATEGA_SBP: "🏦 Оплатить СБП",
+                      PLATEGA_CARD: "💳 Оплатить картой"}.get(
+                          payment_method, "💳 Оплатить"),
                 url=url
             )],
             [InlineKeyboardButton(
