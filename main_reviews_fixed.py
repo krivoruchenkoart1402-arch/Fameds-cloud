@@ -2023,7 +2023,8 @@ async def process_product_edit(message: Message):
         await message.answer("⚠️ Отправь текст.")
         return True
 
-    if not _get_active_product(pid):
+    before = _get_active_product(pid)
+    if not before:
         clear_state(user_id, PRODUCT_EDIT)
         await message.answer("Товар не найден.")
         return True
@@ -2062,6 +2063,9 @@ async def process_product_edit(message: Message):
 
     text, markup = _product_admin_card(_get_active_product(pid))
     await message.answer("✅ Сохранено.\n\n" + text, reply_markup=markup)
+    if field == "stock" and start_restock_broadcast(
+            user_id, pid, number - before["stock"]):
+        await message.answer("📣 Количество выросло, рассылка запущена.")
     return True
 
 
@@ -2468,6 +2472,17 @@ async def broadcast_restock(admin_id, product, qty):
         log.exception("Не удалось отправить отчёт о рассылке")
 
 
+def start_restock_broadcast(admin_id, product_id, qty):
+    """Запускает рассылку о пополнении в фоне, если остаток вырос."""
+    product = _get_active_product(product_id)
+    if not product or qty <= 0:
+        return False
+    task = asyncio.create_task(broadcast_restock(admin_id, product, qty))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return True
+
+
 @dp.callback_query(F.data.startswith("admin_rsok:"))
 async def admin_restock_confirm(callback: CallbackQuery):
     if not _admin_only(callback):
@@ -2512,11 +2527,7 @@ async def admin_restock_confirm(callback: CallbackQuery):
     )
 
     if notify:
-        task = asyncio.create_task(
-            broadcast_restock(callback.from_user.id, product, qty)
-        )
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
+        start_restock_broadcast(callback.from_user.id, pid, qty)
 
 
 # =========================
@@ -4844,6 +4855,10 @@ async def process_items_text(message: Message):
         "Покупатели получат эти данные автоматически после оплаты.",
         reply_markup=_items_card_menu(pid)
     )
+    updated = _get_active_product(pid)
+    if start_restock_broadcast(
+            user_id, pid, updated["stock"] - product["stock"]):
+        await message.answer("📣 Количество выросло, рассылка запущена.")
     return True
 
 
@@ -4918,33 +4933,8 @@ def zeto_retail_price(item):
         return None
 
 
-def _zeto_texts(node, out):
-    if isinstance(node, str):
-        out.append(node)
-    elif isinstance(node, dict):
-        for v in node.values():
-            _zeto_texts(v, out)
-    elif isinstance(node, list):
-        for v in node:
-            _zeto_texts(v, out)
-    return out
-
-
-def zeto_is_restock_event(item):
-    """True только если в тексте товара Zetocnik есть пометка «пополнение».
-
-    Если там «в наличии» (и нет слова «пополнение») — это не событие.
-    """
-    if not isinstance(item, dict):
-        return False
-    text = " ".join(_zeto_texts(item, [])).casefold()
-    if "пополнен" in text or "restock" in text:
-        return True
-    return False
-
-
 async def zeto_sync_stock(notify=True):
-    """Синхронизирует остатки. Рассылка — только при приросте и пометке «пополнение» в тексте."""
+    """Синхронизирует остатки. Рассылка — при любом приросте."""
     with db() as con:
         linked = con.execute(
             "SELECT id, zeto_id, stock, zeto_stock, zeto_seen, own_items, price "
@@ -4987,21 +4977,13 @@ async def zeto_sync_stock(notify=True):
                         "zeto_seen = 1 WHERE id = ?", (total, stock, row["id"])
                     )
                 changed += 1
-            # Рассылаем только при приросте и тексте «пополнение» у товара.
             # Первый запуск синхронизации не считается пополнением.
-            # Текстовый статус «В наличии» сам по себе рассылку не запускает.
             stock_increase = stock - row["zeto_stock"]
-            if (notify and row["zeto_seen"] and stock_increase >= 1
-                    and zeto_is_restock_event(p)):
+            if notify and row["zeto_seen"] and stock_increase >= 1:
                 restocked.append((row["id"], stock_increase))
     for pid, qty in restocked:
-        product = _get_active_product(pid)
-        if product and ADMIN_ID:
-            task = asyncio.create_task(
-                broadcast_restock(ADMIN_ID, product, qty)
-            )
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
+        if ADMIN_ID:
+            start_restock_broadcast(ADMIN_ID, pid, qty)
     return changed
 
 
@@ -5827,11 +5809,7 @@ async def bols_sync_stock(notify=True):
             if notify and row["bols_seen"] and stock > row["bols_stock"]:
                 restocked.append((row["id"], stock - row["bols_stock"]))
     for pid, qty in restocked:
-        product = _get_active_product(pid)
-        if product:
-            task = asyncio.create_task(broadcast_restock(ADMIN_ID, product, qty))
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
+        start_restock_broadcast(ADMIN_ID, pid, qty)
     return changed
 
 
