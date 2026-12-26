@@ -1503,7 +1503,7 @@ ADMIN_COMMANDS_TEXT = (
     "убирает\n"
     "/button_icons — список кнопок и где уже стоят иконки\n"
     "Кнопка «ID наших товаров» в /admin — список ID товаров\n"
-    "Кнопка «Своя рассылка» в /admin — отправить текст всем, включая админа\n"
+    "Кнопка «Своя рассылка» в /admin — отправить текст всем и в канал\n"
     "Кнопка «Привязать товар к Zetocnik» — привязка товара через кнопки\n"
     "Кнопка «Готовые данные» в /admin — свои данные для автовыдачи\n"
     "/zeto_products — товары и баланс Zetocnik\n"
@@ -2074,8 +2074,14 @@ class RegisterUserMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event, data):
         user = getattr(event, "from_user", None)
+        message = event.message if isinstance(event, CallbackQuery) else event
+        chat = getattr(message, "chat", None)
 
-        if user and not user.is_bot:
+        # Писать в личку можно только тем, кто сам открыл бота, поэтому
+        # участников чата (@goldstorchat) в получатели не записываем.
+        # 777000 — служебный аккаунт Telegram.
+        if (user and not user.is_bot and user.id != 777000
+                and chat and chat.type == "private"):
             try:
                 with db() as con:
                     con.execute("""
@@ -2350,7 +2356,7 @@ async def process_restock_qty(message: Message):
     await message.answer(
         f"{product['title']}: +{qty} шт. "
         f"(будет {product['stock'] + qty}), цена {product['price']} ₽.\n\n"
-        f"Рассылка уйдёт {total_users} пользователям.",
+        f"Рассылка уйдёт {total_users} пользователям и в канал {CHANNEL_ID}.",
         reply_markup=builder.as_markup()
     )
     return True
@@ -2365,6 +2371,43 @@ def restock_text(product, qty):
     )
 
 
+async def send_broadcast(chat_id, text, **kwargs):
+    """Возвращает "sent", "unreachable" или "failed"."""
+    try:
+        try:
+            await bot.send_message(chat_id, text, **kwargs)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            await bot.send_message(chat_id, text, **kwargs)
+        return "sent"
+    except TelegramForbiddenError:
+        return "unreachable"
+    except TelegramBadRequest as e:
+        reason = str(e)
+        if ("chat not found" in reason
+                or "USER_BOT_TO_BOT_DISABLED" in reason):
+            return "unreachable"
+        log.exception("рассылка: не доставлено chat=%s", chat_id)
+        return "failed"
+    except Exception:
+        log.exception("рассылка: не доставлено chat=%s", chat_id)
+        return "failed"
+
+
+async def post_to_channel(text, **kwargs):
+    """Публикует рассылку в канале. Возвращает строку для отчёта админу."""
+    try:
+        await bot.send_message(CHANNEL_ID, text, **kwargs)
+        return f"Канал {CHANNEL_ID}: опубликовано"
+    except Exception as e:
+        log.exception("рассылка: не опубликовано в канале")
+        return (
+            f"⚠️ Канал {CHANNEL_ID}: не опубликовано. "
+            + describe_telegram_error(e)
+            + "\nПроверь, что бот — админ канала с правом публикации."
+        )
+
+
 async def broadcast_restock(admin_id, product, qty):
     text, ents = restock_text(product, qty)
     entities = to_message_entities(ents, text)
@@ -2377,41 +2420,49 @@ async def broadcast_restock(admin_id, product, qty):
         )
     ]])
 
+    # В канале кнопка ведёт в бота: callback ответил бы прямо в канал.
+    try:
+        me = await bot.get_me()
+        channel_markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🛒 Купить в боте",
+                url=f"https://t.me/{me.username}",
+                style="primary"
+            )
+        ]])
+    except Exception:
+        log.exception("рассылка: не удалось узнать username бота")
+        channel_markup = None
+
+    channel_report = await post_to_channel(
+        text, entities=entities, reply_markup=channel_markup
+    )
+
     with db() as con:
         ids = [r["user_id"] for r in con.execute(
-            "SELECT user_id FROM users"
+            "SELECT user_id FROM users WHERE user_id > 0 AND user_id != 777000"
         )]
     if admin_id and admin_id not in ids:
         ids.append(admin_id)
 
-    sent = blocked = failed = 0
+    counts = {"sent": 0, "unreachable": 0, "failed": 0}
 
     for uid in ids:
-        try:
-            try:
-                await bot.send_message(uid, text, entities=entities,
-                                       reply_markup=markup)
-            except TelegramRetryAfter as e:
-                await asyncio.sleep(e.retry_after + 1)
-                await bot.send_message(uid, text, entities=entities,
-                                       reply_markup=markup)
-            sent += 1
-        except TelegramForbiddenError:
-            blocked += 1
-        except Exception:
-            failed += 1
-            log.exception("рассылка: не доставлено user=%s", uid)
-
+        counts[await send_broadcast(
+            uid, text, entities=entities, reply_markup=markup
+        )] += 1
         await asyncio.sleep(0.05)
 
-    log.info("restock broadcast product=%s sent=%s blocked=%s failed=%s",
-             product["id"], sent, blocked, failed)
+    log.info("restock broadcast product=%s %s", product["id"], counts)
 
     try:
         await bot.send_message(
             admin_id,
-            f"📣 Рассылка завершена: доставлено {sent}, "
-            f"заблокировали бота {blocked}, ошибок {failed}."
+            "📣 Рассылка завершена.\n\n"
+            f"{channel_report}\n"
+            f"Доставлено: {counts['sent']}\n"
+            f"Не открывали бота или заблокировали: {counts['unreachable']}\n"
+            f"Ошибок: {counts['failed']}"
         )
     except Exception:
         log.exception("Не удалось отправить отчёт о рассылке")
@@ -2708,42 +2759,34 @@ async def receive_text(message: Message):
         entities = entities_to_list(message.entities)
         with db() as con:
             ids = [r["user_id"] for r in con.execute(
-                "SELECT user_id FROM users"
+                "SELECT user_id FROM users "
+                "WHERE user_id > 0 AND user_id != 777000"
             )]
         if user_id not in ids:
             ids.append(user_id)
 
         clear_state(user_id, "broadcast")
-        sent = blocked = failed = 0
+        counts = {"sent": 0, "unreachable": 0, "failed": 0}
         telegram_entities = to_message_entities(entities, text)
         await message.answer(
-            f"📣 Начинаю рассылку для {len(ids)} получателей. "
-            "Тебе тоже придёт это сообщение."
+            f"📣 Начинаю рассылку: канал {CHANNEL_ID} и "
+            f"{len(ids)} получателей. Тебе тоже придёт это сообщение."
+        )
+        channel_report = await post_to_channel(
+            text, entities=telegram_entities
         )
         for uid in ids:
-            try:
-                try:
-                    await bot.send_message(
-                        uid, text, entities=telegram_entities
-                    )
-                except TelegramRetryAfter as e:
-                    await asyncio.sleep(e.retry_after + 1)
-                    await bot.send_message(
-                        uid, text, entities=telegram_entities
-                    )
-                sent += 1
-            except TelegramForbiddenError:
-                blocked += 1
-            except Exception:
-                failed += 1
-                log.exception("custom broadcast: user=%s", uid)
+            counts[await send_broadcast(
+                uid, text, entities=telegram_entities
+            )] += 1
             await asyncio.sleep(0.05)
 
         await message.answer(
             "✅ Рассылка завершена.\n\n"
-            f"Доставлено: {sent}\n"
-            f"Бот заблокирован: {blocked}\n"
-            f"Ошибок: {failed}"
+            f"{channel_report}\n"
+            f"Доставлено: {counts['sent']}\n"
+            f"Не открывали бота или заблокировали: {counts['unreachable']}\n"
+            f"Ошибок: {counts['failed']}"
         )
         return
 
@@ -5252,7 +5295,8 @@ async def admin_broadcast_start(callback: CallbackQuery):
     set_state(callback.from_user.id, "broadcast", "text", {})
     await callback.message.answer(
         "📣 Отправь одним сообщением текст рассылки.\n\n"
-        "Сообщение получат все пользователи бота, включая тебя. "
+        "Сообщение получат все пользователи бота, включая тебя, "
+        f"и оно появится в канале {CHANNEL_ID}. "
         "Поддерживается обычное форматирование Telegram.\n"
         "Для отмены отправь /cancel."
     )
